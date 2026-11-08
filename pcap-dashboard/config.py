@@ -1,0 +1,123 @@
+"""Project-wide constants: tshark locations and fields, display limits, and AI settings.
+
+Keeping these values in one place means the parser, the analysis code and the UI
+cannot drift apart (for example, two modules using different truncation limits).
+"""
+
+from __future__ import annotations
+
+# --- tshark discovery (Section 3.1) -------------------------------------------------
+
+# Environment variable the user can set when tshark is installed somewhere unusual.
+TSHARK_ENV_VAR = "TSHARK_PATH"
+
+# Fallback locations checked after TSHARK_PATH and the shell PATH, in this order.
+TSHARK_FALLBACK_PATHS: tuple[str, ...] = (
+    "/Applications/Wireshark.app/Contents/MacOS/tshark",
+    "/opt/homebrew/bin/tshark",
+    "/usr/local/bin/tshark",
+)
+
+# Every tshark call is bounded so that a huge or malformed file cannot hang the UI.
+TSHARK_TIMEOUT_SECONDS = 120
+
+# These are Wireshark's defaults; we pass them explicitly so the frame in which
+# HTTP is reassembled is guaranteed to be the same frame Wireshark shows.
+TSHARK_REASSEMBLY_PREFS: list[str] = [
+    "-o", "tcp.desegment_tcp_streams:TRUE",
+    "-o", "http.desegment_headers:TRUE",
+    "-o", "http.desegment_body:TRUE",
+]
+
+# --- Field lists for the three tshark passes (Section 5) -----------------------------
+# All names below were checked against `tshark -G fields` on TShark 4.6.9.
+
+PACKET_FIELDS: list[str] = [
+    "frame.number", "frame.time_epoch", "frame.time_relative", "frame.len",
+    "frame.protocols", "_ws.col.protocol",
+    "eth.src", "eth.dst",
+    "ip.src", "ip.dst", "ipv6.src", "ipv6.dst",
+    "tcp.srcport", "tcp.dstport", "udp.srcport", "udp.dstport",
+    "tcp.stream", "udp.stream",
+]
+
+HTTP_FIELDS: list[str] = [
+    "frame.number", "frame.time_epoch", "frame.time_relative",
+    "ip.src", "ip.dst", "ipv6.src", "ipv6.dst",
+    "tcp.srcport", "tcp.dstport", "tcp.stream",
+    "tcp.segment", "tcp.segment.count",
+    "http.request", "http.response",
+    "http.request.method", "http.request.uri", "http.request.full_uri", "http.request.version",
+    "http.host", "http.user_agent", "http.request.line",
+    "http.response.code", "http.response.phrase", "http.response.version", "http.response.line",
+    "http.server", "http.content_type", "http.content_length_header",
+    "http.time", "http.response_in", "http.request_in",
+    "urlencoded-form.key", "urlencoded-form.value",
+    "http.file_data",
+]
+
+# HTTP fields that can legitimately occur several times in one frame, so they are
+# kept as lists instead of being reduced to their first value (Section 5.2).
+HTTP_MULTI_VALUE_FIELDS: frozenset[str] = frozenset({
+    "http.request.line", "http.response.line", "tcp.segment",
+    "urlencoded-form.key", "urlencoded-form.value",
+})
+
+TLS_FIELDS: list[str] = [
+    "frame.number", "frame.time_epoch", "frame.len",
+    "ip.src", "ip.dst", "ipv6.src", "ipv6.dst",
+    "tcp.srcport", "tcp.dstport", "tcp.stream",
+    "tls.handshake.type", "tls.handshake.extensions_server_name",
+    "tls.handshake.version", "tls.handshake.extensions.supported_version",
+    "tls.record.content_type", "tls.record.length",
+]
+
+# TLS fields that repeat when one frame carries several TLS records or handshakes.
+TLS_MULTI_VALUE_FIELDS: frozenset[str] = frozenset({
+    "tls.handshake.type", "tls.handshake.version",
+    "tls.handshake.extensions.supported_version",
+    "tls.record.content_type", "tls.record.length",
+})
+
+# Payload-like tokens skipped when `_ws.col.protocol` is unavailable and the protocol
+# has to be derived from the last token of `frame.protocols` (Section 5.1).
+IGNORED_PROTOCOL_TOKENS: frozenset[str] = frozenset({
+    "data", "media", "urlencoded-form", "data-text-lines", "xml", "json",
+})
+IGNORED_PROTOCOL_PREFIXES: tuple[str, ...] = ("image-",)
+
+# --- Display limits -------------------------------------------------------------------
+
+BODY_PREVIEW_MAX_CHARS = 4096
+TOP_N_ENDPOINTS = 10
+TOP_N_CONVERSATIONS = 10
+TOP_N_PROTOCOLS_IN_BAR_CHART = 10
+TOP_N_PROTOCOLS_IN_TIMELINE = 5
+TIMESTAMP_DISPLAY_FORMAT = "%Y-%m-%d %H:%M:%S.%f"
+
+# --- Charts (Section 9.2): one restrained categorical palette for every chart ---------
+
+PLOTLY_TEMPLATE = "simple_white"
+CHART_PALETTE: list[str] = [
+    "#1F4E79",  # deep blue
+    "#2E8B57",  # sea green
+    "#C0504D",  # muted red
+    "#E1A33B",  # ochre
+    "#7A5C99",  # muted purple
+    "#8C8C8C",  # gray, reserved for "Other"
+]
+
+# --- HTTP vs HTTPS (Section 7.4) ------------------------------------------------------
+
+HTTPS_PORT = 443
+TLS_CONTENT_TYPE_APPLICATION_DATA = 23
+TLS_HANDSHAKE_TYPE_CLIENT_HELLO = 1
+TLS_HANDSHAKE_TYPE_SERVER_HELLO = 2
+
+# --- AI assistant (Section 8) ---------------------------------------------------------
+
+GROQ_API_KEY_ENV_VAR = "GROQ_API_KEY"
+GROQ_MODEL_ENV_VAR = "GROQ_MODEL"
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+FALLBACK_GROQ_MODEL = "llama-3.3-70b-versatile"
+MAX_TOOL_ROUNDS = 5

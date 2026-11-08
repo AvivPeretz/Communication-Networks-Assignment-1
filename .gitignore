@@ -1,0 +1,11 @@
+# Secrets: the Groq API key lives only in .env files and must never be committed.
+.env
+**/.env
+
+# Local environments and caches
+.venv/
+**/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store

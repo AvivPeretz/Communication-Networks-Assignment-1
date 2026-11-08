@@ -1,0 +1,572 @@
+"""Streamlit entry point for the PCAP Dashboard (UI only, no parsing logic).
+
+This module only arranges widgets. Parsing lives in pcap_parser.py, every number
+comes from analysis.py, and the AI lives in ai_assistant.py.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import tempfile
+
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+
+import ai_assistant
+import analysis
+import config
+import pcap_parser
+import report
+from pcap_parser import CaptureParseError, ParsedCapture
+from streamlit.runtime.uploaded_file_manager import UploadedFile
+
+logger = logging.getLogger("pcap_dashboard")
+logging.basicConfig(level=logging.INFO)
+
+CAPTURE_FILE_TYPES = ["pcap", "pcapng", "cap"]
+
+# The single custom CSS block allowed by Section 9.2: hide the Streamlit footer and
+# tighten the top padding. Nothing else is restyled.
+PAGE_CSS = """
+<style>
+footer {visibility: hidden;}
+.block-container {padding-top: 2.5rem; padding-bottom: 3rem;}
+</style>
+"""
+
+
+# --- Startup and loading ----------------------------------------------------------------
+
+
+@st.cache_resource
+def detect_parser() -> tuple[str | None, str | None]:
+    """Find tshark and its version once per server process, and log the result."""
+    tshark_path = pcap_parser.find_tshark()
+    if tshark_path is None:
+        logger.warning("tshark was not found.")
+        return None, None
+    version_label = pcap_parser.get_tshark_version(tshark_path)
+    logger.info("Using %s at %s", version_label, tshark_path)
+    return tshark_path, version_label
+
+
+def store_upload(uploaded_file: UploadedFile) -> tuple[str, str]:
+    """Write an uploaded file to a temporary file once and return (path, sha256).
+
+    tshark needs a real file on disk. The path is remembered per SHA-256 so that
+    Streamlit's frequent reruns do not keep writing new temporary files.
+    """
+    file_bytes = uploaded_file.getvalue()
+    sha256 = hashlib.sha256(file_bytes).hexdigest()
+    saved_paths: dict[str, str] = st.session_state.setdefault("saved_capture_paths", {})
+    if sha256 not in saved_paths or not os.path.exists(saved_paths[sha256]):
+        suffix = os.path.splitext(uploaded_file.name)[1] or ".pcapng"
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temporary_file:
+            temporary_file.write(file_bytes)
+            saved_paths[sha256] = temporary_file.name
+    return saved_paths[sha256], sha256
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def load_capture(sha256: str, file_name: str, _file_path: str, _tshark_path: str) -> ParsedCapture:
+    """Parse a capture once per file content (the cache key is its SHA-256).
+
+    Arguments starting with "_" are excluded from Streamlit's cache key: the temporary
+    path changes between sessions, but the content (and therefore the result) does not.
+    """
+    return pcap_parser.parse_capture(_file_path, file_name, _tshark_path)
+
+
+def show_notice(message: str) -> None:
+    """Show a plain-text notice (no colored alert boxes, per the visual constraints)."""
+    st.markdown(message)
+
+
+def reset_state_for_new_file(sha256: str) -> None:
+    """Clear the AI conversation and selections when a different file is loaded."""
+    if st.session_state.get("active_sha256") != sha256:
+        st.session_state["active_sha256"] = sha256
+        st.session_state["chat_history"] = []
+
+
+# --- Overview tab (R24-R26) -------------------------------------------------------------
+
+
+def build_traffic_chart(traffic: pd.DataFrame) -> go.Figure:
+    """Stacked area chart of bytes over time, one series per protocol plus "Other"."""
+    protocol_names = [name for name in traffic["Protocol"].unique() if name != "Other"]
+    color_map = {name: config.CHART_PALETTE[index] for index, name in enumerate(protocol_names)}
+    color_map["Other"] = config.CHART_PALETTE[-1]
+    figure = px.area(
+        traffic, x="Time", y="Bytes", color="Protocol",
+        color_discrete_map=color_map, template=config.PLOTLY_TEMPLATE,
+    )
+    figure.update_layout(margin={"l": 0, "r": 0, "t": 10, "b": 0}, legend_title_text="Protocol")
+    return figure
+
+
+def build_protocol_chart(protocols: pd.DataFrame) -> go.Figure:
+    """Horizontal bar chart of packet counts for the ten most common protocols."""
+    top_protocols = protocols.head(config.TOP_N_PROTOCOLS_IN_BAR_CHART)
+    figure = px.bar(
+        top_protocols, x="Packets", y="Protocol", orientation="h",
+        template=config.PLOTLY_TEMPLATE, color_discrete_sequence=config.CHART_PALETTE,
+    )
+    # Largest bar on top, as people read a ranking from the top down.
+    figure.update_yaxes(categoryorder="total ascending")
+    figure.update_layout(margin={"l": 0, "r": 0, "t": 10, "b": 0})
+    return figure
+
+
+def render_overview_tab(capture: ParsedCapture) -> None:
+    """Metrics, endpoint/protocol/conversation tables and the two charts."""
+    summary = analysis.compute_capture_summary(capture)
+    if summary.packet_count == 0:
+        show_notice("This capture is valid but contains no packets.")
+
+    # A full "YYYY-MM-DD HH:MM:SS.ffffff" value is too wide for a metric card, so the
+    # card shows the clock time with the date in its label, and the caption below
+    # repeats both timestamps in full.
+    start_text = analysis.format_timestamp(summary.start_time)
+    end_text = analysis.format_timestamp(summary.end_time)
+    metric_columns = st.columns([1, 2, 2, 1])
+    metric_columns[0].metric("Packets", f"{summary.packet_count:,}")
+    metric_columns[1].metric(f"Start time, {start_text[:10]}" if start_text else "Start time", start_text[11:] or "–")
+    metric_columns[2].metric(f"End time, {end_text[:10]}" if end_text else "End time", end_text[11:] or "–")
+    metric_columns[3].metric("Duration", f"{summary.duration_s:.3f} s")
+    if start_text:
+        st.caption(
+            f"From {start_text} to {end_text} (this computer's local time) · "
+            f"{summary.total_bytes:,} bytes in total."
+        )
+
+    endpoints_column, protocols_column = st.columns(2)
+    with endpoints_column:
+        st.subheader("Top endpoints")
+        st.dataframe(analysis.compute_top_endpoints(capture.packets), hide_index=True, width="stretch")
+    protocols = analysis.compute_protocol_counts(capture.packets)
+    with protocols_column:
+        st.subheader("Protocols")
+        st.dataframe(
+            protocols, hide_index=True, width="stretch",
+            column_config={"% of packets": st.column_config.NumberColumn(format="%.1f%%")},
+        )
+
+    st.subheader("Top conversations")
+    st.dataframe(analysis.compute_top_conversations(capture.packets), hide_index=True, width="stretch")
+
+    if summary.packet_count == 0:
+        return
+    traffic, bucket_size = analysis.compute_traffic_over_time(capture.packets)
+    st.subheader("Traffic over time")
+    st.caption(f"Bytes per {bucket_size:g} s interval, by protocol.")
+    st.plotly_chart(build_traffic_chart(traffic), width="stretch", theme=None)
+
+    st.subheader("Protocol distribution")
+    st.caption("Packets per protocol, ten most common.")
+    st.plotly_chart(build_protocol_chart(protocols), width="stretch", theme=None)
+
+
+# --- HTTP transactions tab (R27-R29) ----------------------------------------------------
+
+def render_transactions_tab(
+    capture: ParsedCapture, transactions: pd.DataFrame, file_path: str, tshark_path: str, sha256: str,
+) -> None:
+    """Summary line, selectable transaction table, and details of the selected row."""
+    if transactions.empty:
+        st.markdown(analysis.NO_HTTP_MESSAGE)
+        return
+
+    outcome_counts = analysis.count_transaction_outcomes(transactions)
+    st.markdown(
+        f"{outcome_counts['transactions']} transactions · "
+        f"{outcome_counts['without_response']} requests without response · "
+        f"{outcome_counts['orphan_responses']} orphan responses"
+    )
+    if outcome_counts["wireshark_mismatches"]:
+        # Section 6.4: a disagreement with Wireshark must be visible, never hidden.
+        show_notice(
+            f"**{outcome_counts['wireshark_mismatches']} transaction(s) pair differently from "
+            "Wireshark** (\"Matches Wireshark\" is \"No\"). Check those rows before relying on them."
+        )
+    else:
+        # The table is wide, so the cross-check result is also stated here in words.
+        st.caption("Matches Wireshark: every transaction is paired exactly as Wireshark pairs it.")
+
+    selection_event = st.dataframe(
+        analysis.build_transaction_table(transactions),
+        hide_index=True, width="stretch",
+        on_select="rerun", selection_mode="single-row",
+        # Keying by file means a newly uploaded capture starts with no selection.
+        key=f"transaction_table_{sha256}",
+        # Narrow numeric columns so all 14 columns, including "Matches Wireshark",
+        # fit without horizontal scrolling.
+        column_config={
+            "ID": st.column_config.NumberColumn(width="small"),
+            "Stream": st.column_config.NumberColumn(width="small"),
+            "Method": st.column_config.TextColumn(width="small"),
+            "Src port": st.column_config.NumberColumn(format="%d", width="small"),
+            "Dst port": st.column_config.NumberColumn(format="%d", width="small"),
+            "Status": st.column_config.TextColumn(width="small"),
+            "Response time (ms)": st.column_config.NumberColumn(format="%.3f", width="small"),
+            "Request frame": st.column_config.NumberColumn(width="small"),
+            "Response frame": st.column_config.NumberColumn(width="small"),
+            "Matches Wireshark": st.column_config.TextColumn(width="small"),
+        },
+    )
+    selected_rows = selection_event.selection.rows
+    if not selected_rows:
+        st.caption("Select a transaction to view its details.")
+        return
+    render_transaction_details(capture, transactions.iloc[selected_rows[0]], file_path, tshark_path, sha256)
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def load_followed_stream(sha256: str, stream_id: int, _file_path: str, _tshark_path: str) -> str:
+    """Run tshark's Follow HTTP Stream once per file and stream (cached)."""
+    return pcap_parser.follow_http_stream(_file_path, stream_id, _tshark_path)
+
+
+def show_key_values(rows: list[tuple[str, object]]) -> None:
+    """Show label/value pairs as a compact two-column table."""
+    table = pd.DataFrame(
+        [(label, "" if value is None else str(value)) for label, value in rows],
+        columns=["Field", "Value"],
+    )
+    # A static table sizes the label column to its content and wraps long values
+    # such as the User-Agent, so nothing is cut off.
+    st.table(table.set_index("Field"))
+
+
+def show_header_lines(header_lines: list[str]) -> None:
+    """Show HTTP header lines exactly as they appeared on the wire."""
+    st.code("\n".join(header_lines) if header_lines else "(no header lines)", language=None, wrap_lines=True)
+
+
+def render_transaction_details(
+    capture: ParsedCapture, transaction: pd.Series, file_path: str, tshark_path: str, sha256: str,
+) -> None:
+    """Request, parameters, response, reassembly, body and Follow HTTP stream (Section 6.6)."""
+    details = analysis.build_transaction_details(capture, transaction)
+    st.subheader(f"Transaction {details['transaction_id']}")
+    if details["label"]:
+        st.markdown(details["label"] + ".")
+
+    st.markdown("#### Request")
+    request = details["request"]
+    if request is None:
+        st.caption("No request was captured for this response.")
+    else:
+        show_key_values([
+            ("Request line", request["request_line"]),
+            ("Frame", request["frame"]),
+            ("Timestamp", request["timestamp"]),
+            ("Relative time (s)", f"{request['relative_time_s']:.6f}"),
+            ("Source", request["source"]),
+            ("Destination", request["destination"]),
+            ("TCP stream", details["tcp_stream"]),
+            ("Host", request["host"]),
+            ("User-Agent", request["user_agent"]),
+        ])
+        st.caption("Request header lines")
+        show_header_lines(request["header_lines"])
+
+    st.markdown("#### Parameters")
+    if details["parameters"]:
+        st.dataframe(pd.DataFrame(details["parameters"]), hide_index=True, width="stretch")
+    else:
+        st.caption("No parameters were sent in the URI or in a form body.")
+
+    st.markdown("#### Response")
+    response = details["response"]
+    if response is None:
+        st.caption("No response was captured for this request.")
+    else:
+        show_key_values([
+            ("Status line", response["status_line"]),
+            ("Frame", response["frame"]),
+            ("Timestamp", response["timestamp"]),
+            ("Response time (ms)", f"{details['response_time_ms']:.3f}" if details["response_time_ms"] is not None else "–"),
+            ("Server", response["server"]),
+            ("Content-Type", response["content_type"]),
+            ("Content-Length", response["content_length"]),
+        ])
+        st.caption("Response header lines")
+        show_header_lines(response["header_lines"])
+
+        st.markdown("#### TCP reassembly")
+        st.markdown(details["tcp_reassembly"])
+
+        st.markdown("#### Body preview")
+        body = details["body_preview"]
+        if not body["text"]:
+            st.caption("The response has no body.")
+        else:
+            st.code(body["text"], language=None, wrap_lines=True)
+            if body["truncated"]:
+                st.caption(
+                    f"Truncated: showing the first {config.BODY_PREVIEW_MAX_CHARS:,} characters "
+                    f"of a {body['size_bytes']:,}-byte body."
+                )
+
+    stream_id = details["tcp_stream"]
+    if stream_id is not None:
+        with st.expander("Follow HTTP stream"):
+            st.caption(f"Equivalent to Wireshark's Follow HTTP Stream for TCP stream {stream_id}.")
+            st.code(load_followed_stream(sha256, stream_id, file_path, tshark_path), language=None, wrap_lines=True)
+
+
+# --- HTTP vs HTTPS tab (R35) ------------------------------------------------------------
+
+
+def render_comparison_tab(capture: ParsedCapture, tshark_path: str) -> ParsedCapture | None:
+    """Visibility report for the loaded capture and an optional second one.
+
+    Returns the second capture (or None) so the AI tool can include it as well.
+    """
+    second_upload = st.file_uploader("Upload a second capture for comparison", type=CAPTURE_FILE_TYPES)
+    comparison_capture: ParsedCapture | None = None
+    if second_upload is not None:
+        second_path, second_sha256 = store_upload(second_upload)
+        try:
+            with st.spinner("Reading capture…"):
+                comparison_capture = load_capture(second_sha256, second_upload.name, second_path, tshark_path)
+        except CaptureParseError as error:
+            show_notice(f"**Capture 2: {error}**")
+
+    captures = [capture] + ([comparison_capture] if comparison_capture is not None else [])
+    st.markdown("  \n".join(
+        f"**Capture {position}:** {item.file_name} ({analysis.classify_capture(item)})"
+        for position, item in enumerate(captures, start=1)
+    ))
+    # A static table wraps long cells, so every statement and its evidence stays readable.
+    st.table(analysis.build_visibility_table(captures).set_index("Item"))
+    st.caption(analysis.ENCRYPTION_EXPLANATION)
+    return comparison_capture
+
+
+# --- Ask AI tab (R30-R32) ---------------------------------------------------------------
+
+
+def render_answer_support(answer: ai_assistant.AssistantAnswer) -> None:
+    """Show the citation check, the Evidence table and the Tool calls under an answer."""
+    for frame in answer.unverified_frames:
+        st.markdown(f"**Unverified reference: frame {frame}**")
+
+    with st.expander("Evidence"):
+        if answer.evidence:
+            evidence_table = pd.DataFrame(answer.evidence).rename(columns={
+                "frame": "Frame", "timestamp": "Timestamp",
+                "relative_time_s": "Relative time (s)", "detail": "Detail",
+            })
+            st.dataframe(
+                evidence_table, hide_index=True, width="stretch",
+                column_config={"Relative time (s)": st.column_config.NumberColumn(format="%.6f")},
+            )
+        else:
+            st.caption("No capture data was used for this answer.")
+
+    with st.expander("Tool calls"):
+        if answer.tool_calls:
+            for call in answer.tool_calls:
+                st.code(f"{call.name}({json.dumps(call.arguments)})", language=None)
+        else:
+            st.caption("The assistant did not call any tool.")
+
+
+# Streamlit's default chat avatars are red and orange; neutral icons keep the chat
+# within the black, white and gray palette (Section 9.2) while still showing who speaks.
+CHAT_AVATARS = {"user": ":material/person:", "assistant": ":material/analytics:"}
+
+
+def render_ask_tab(context: ai_assistant.AnalysisContext) -> None:
+    """A minimal question-and-answer chat grounded in the capture's tool results."""
+    if not ai_assistant.is_configured():
+        st.markdown(ai_assistant.MISSING_KEY_MESSAGE)
+        return
+
+    # The conversation is drawn into a container placed above the input box, so the
+    # input stays at the bottom like a normal chat even right after a new answer.
+    conversation = st.container()
+    question = st.chat_input("Ask a question about this capture")
+
+    history: list[dict] = st.session_state.setdefault("chat_history", [])
+    with conversation:
+        for turn in history:
+            with st.chat_message(turn["role"], avatar=CHAT_AVATARS[turn["role"]]):
+                st.markdown(turn["content"])
+                if turn.get("answer") is not None:
+                    render_answer_support(turn["answer"])
+    if not question:
+        return
+
+    # Only earlier successful question/answer text is sent back; never any capture data.
+    text_history = [
+        {"role": turn["role"], "content": turn["content"]}
+        for turn in history if not turn.get("is_error")
+    ]
+    with conversation:
+        with st.chat_message("user", avatar=CHAT_AVATARS["user"]):
+            st.markdown(question)
+        with st.chat_message("assistant", avatar=CHAT_AVATARS["assistant"]):
+            with st.spinner("Analyzing the capture…"):
+                answer = ai_assistant.answer_question(question, context, history=text_history)
+            st.markdown(answer.text)
+            render_answer_support(answer)
+
+    history.append({"role": "user", "content": question, "is_error": answer.is_error})
+    history.append({"role": "assistant", "content": answer.text, "answer": answer, "is_error": answer.is_error})
+
+
+# --- Capture report tab (R35, creativity) -----------------------------------------------
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def load_report_facts(sha256: str, file_name: str, _capture: ParsedCapture) -> dict:
+    """Build the report facts once per file (the cache key is its SHA-256 and its name).
+
+    The name is part of the key because the report quotes it: the same bytes uploaded
+    under another name must not show the old name.
+    """
+    return report.build_report_facts(_capture)
+
+
+def show_evidence_table(evidence: list[dict]) -> None:
+    """The Frame / Timestamp / Relative time / Detail table used under each report section."""
+    if not evidence:
+        st.caption("No frames to show for this section.")
+        return
+    evidence_table = pd.DataFrame(evidence).rename(columns={
+        "frame": "Frame", "timestamp": "Timestamp", "relative_time_s": "Relative time (s)", "detail": "Detail",
+    })
+    st.dataframe(
+        evidence_table[["Frame", "Timestamp", "Relative time (s)", "Detail"]], hide_index=True, width="stretch",
+        column_config={"Relative time (s)": st.column_config.NumberColumn(format="%.6f")},
+    )
+
+
+def render_report_summary(facts: dict, sha256: str) -> None:
+    """The optional AI summary: generated only on click, then kept for this file."""
+    if not ai_assistant.is_configured():
+        st.caption(ai_assistant.MISSING_KEY_SUMMARY_MESSAGE)
+        return
+
+    narratives: dict[str, ai_assistant.NarrativeResult] = st.session_state.setdefault("report_narratives", {})
+    narrative = narratives.get(sha256)
+    if narrative is None:
+        st.caption("A short story of this capture, written by AI using only the facts in this report.")
+        if st.button("Generate plain-language summary"):
+            with st.spinner("Writing the summary…"):
+                narrative = ai_assistant.generate_report_narrative(facts)
+            if narrative.is_error:
+                # Errors are shown but not kept, so the button can be used again.
+                st.markdown(f"**{narrative.text}**")
+                return
+            narratives[sha256] = narrative
+    if narrative is None:
+        return
+
+    st.markdown(report.render_section_markdown(facts, "summary", narrative.text))
+    st.caption("Written by AI from this report's facts only. Check it against the sections below.")
+    for frame in narrative.unverified_frames:
+        st.markdown(f"**Unverified reference: frame {frame}**")
+    with st.expander("Evidence"):
+        show_evidence_table(narrative.evidence)
+
+
+def render_report_tab(capture: ParsedCapture, sha256: str) -> None:
+    """A plain-language report of the whole capture, section by section, with evidence."""
+    facts = load_report_facts(sha256, capture.file_name, capture)
+    # A narrower text column keeps lines at a comfortable reading length.
+    text_column, _ = st.columns([3, 1])
+    with text_column:
+        st.caption(
+            "Everything below is computed from the capture by the dashboard itself. "
+            "Frame numbers in brackets are the evidence; each section's evidence is listed under it."
+        )
+        for section_id, title in report.SECTION_TITLES:
+            st.subheader(title)
+            if section_id == "summary":
+                render_report_summary(facts, sha256)
+                continue
+            st.markdown(report.render_section_markdown(facts, section_id))
+            # Sections with nothing to cite (e.g. no HTTPS traffic) get no empty expander;
+            # the glossary holds definitions, not facts from the capture.
+            evidence = report.section_evidence(facts, section_id)
+            if evidence:
+                with st.expander("Evidence"):
+                    show_evidence_table(evidence)
+
+
+# --- Page -------------------------------------------------------------------------------
+
+
+def main() -> None:
+    """Render the sidebar and, once a capture is loaded, the five tabs."""
+    st.set_page_config(page_title="PCAP Dashboard", layout="wide")
+    st.markdown(PAGE_CSS, unsafe_allow_html=True)
+    tshark_path, version_label = detect_parser()
+
+    with st.sidebar:
+        st.title("PCAP Dashboard")
+        st.caption("Version 1")
+        uploaded_file = st.file_uploader("Upload capture", type=CAPTURE_FILE_TYPES)
+        file_info_area = st.container()
+        st.divider()
+        st.caption(f"Parser: {version_label}" if version_label else "Parser: not found")
+
+    if tshark_path is None:
+        show_notice(
+            "**Wireshark is needed to read captures.** The dashboard uses Wireshark's "
+            "command-line tool, which was not found on this Mac. Install Wireshark from "
+            "wireshark.org, or run `brew install --cask wireshark`, then restart the dashboard."
+        )
+        return
+    if uploaded_file is None:
+        st.markdown("Upload a PCAP or PCAPNG file to begin.")
+        return
+
+    file_path, sha256 = store_upload(uploaded_file)
+    with file_info_area:
+        st.caption(
+            f"{uploaded_file.name}  \n"
+            f"{uploaded_file.size:,} bytes  \n"
+            f"SHA-256 {sha256[:12]}"
+        )
+    reset_state_for_new_file(sha256)
+
+    try:
+        with st.spinner("Reading capture…"):
+            capture = load_capture(sha256, uploaded_file.name, file_path, tshark_path)
+    except CaptureParseError as error:
+        show_notice(f"**{error}**")
+        return
+    for warning in capture.warnings:
+        show_notice(f"**Note:** {warning}")
+
+    overview_tab, transactions_tab, ask_tab, comparison_tab, report_tab = st.tabs(
+        ["Overview", "HTTP transactions", "Ask AI", "HTTP vs HTTPS", "Capture report"]
+    )
+    transactions = analysis.match_transactions(capture.http_packets)
+    with overview_tab:
+        render_overview_tab(capture)
+    with transactions_tab:
+        render_transactions_tab(capture, transactions, file_path, tshark_path, sha256)
+    # The comparison tab is filled before the Ask AI tab so the AI can also see the
+    # second capture. Tabs are displayed in the order declared above, not this order.
+    with comparison_tab:
+        comparison_capture = render_comparison_tab(capture, tshark_path)
+    with ask_tab:
+        render_ask_tab(ai_assistant.AnalysisContext(
+            capture=capture, transactions=transactions, comparison_capture=comparison_capture,
+        ))
+    with report_tab:
+        render_report_tab(capture, sha256)
+
+
+main()
