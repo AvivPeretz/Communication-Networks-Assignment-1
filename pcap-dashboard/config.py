@@ -54,6 +54,16 @@ TCP_FLAG_RST = 0x04
 TCP_FLAG_PSH = 0x08
 TCP_FLAG_ACK = 0x10
 
+# --- V2: flow analysis -----------------------------------------------------------------
+
+# Ports of our Assignment 2 system: the proxy listens on 5554 and the server on 5555.
+# The Flows tab uses them to hide the unrelated traffic that loopback captures contain.
+SYSTEM_PORTS: frozenset[int] = frozenset({5554, 5555})
+
+# Direction labels for the per-packet direction feature (Section 12 of Assignment 2).
+DIRECTION_CLIENT_TO_SERVER = 1
+DIRECTION_SERVER_TO_CLIENT = -1
+
 HTTP_FIELDS: list[str] = [
     "frame.number", "frame.time_epoch", "frame.time_relative",
     "ip.src", "ip.dst", "ipv6.src", "ipv6.dst",
