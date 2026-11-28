@@ -1,4 +1,4 @@
-# PCAP Dashboard (Version 1)
+# PCAP Dashboard (Version 2)
 
 A local dashboard that reads a PCAP or PCAPNG capture file, extracts the traffic
 details itself, and reproduces the answers to Parts A and B of the assignment
@@ -6,7 +6,11 @@ automatically. It also includes an AI assistant that answers free-text questions
 using only data extracted from the capture, and shows the frames each answer is
 based on.
 
-Communication Networks course, Assignment 1, Part C.
+Communication Networks course. Version 1 was Assignment 1, Part C (git tag `v1`).
+Version 2 is Assignment 2, Part C: it adds general traffic analysis. Any capture
+can be split into flows, and features are extracted from each flow (see
+[Flow analysis (V2)](#flow-analysis-v2)). Everything from Version 1 still works
+unchanged. `git diff v1` shows exactly what Version 2 added.
 
 ## Requirements
 
@@ -57,13 +61,16 @@ pytest
 ## Usage
 
 Upload a `.pcap`, `.pcapng` or `.cap` file with **Browse files** in the sidebar. The
-captures used for the assignment are in `captures/`.
+captures used for the assignments are in `captures/`: `Assignment_1_*` for
+Version 1, and `scenario1_server_only`, `scenario2_server_proxy` and
+`scenario3_server_down` (the Assignment 2 Part B recordings) for Version 2.
 
 | Tab | What it shows |
 |---|---|
 | **Overview** | Packet count, start and end time, duration, top endpoints, protocols, top conversations, traffic over time by protocol, and protocol distribution. |
 | **HTTP transactions** | Every HTTP request matched with its response: method, host, URI, addresses, ports, status, response time and frame numbers. Select a row to see the request and response headers, the parameters and where they were sent, TCP reassembly, the body, and Wireshark's Follow HTTP Stream output. |
-| **Ask AI** | Ask a question in plain English, for example "Which request was the slowest?". Under each answer, **Evidence** lists the frames the answer is based on, and **Tool calls** shows how it was derived. |
+| **Flows** (V2) | Every flow (connection) of the capture: client and server address and port, start and end time, duration, packets and bytes. By default it shows only the flows of the Assignment 2 system (ports 5554 and 5555). Select a flow to see its basic features (first 30 packets, with a chart of packet sizes by direction) and its extra features, with the application data they were read from. |
+| **Ask AI** | Ask a question in plain English, for example "Which request was the slowest?" or "In which flow did the proxy answer from its cache?". Under each answer, **Evidence** lists the frames the answer is based on, and **Tool calls** shows how it was derived. |
 | **HTTP vs HTTPS** | What an observer can and cannot see. Optionally upload a second capture (for example an HTTPS capture) to compare them side by side. Every statement cites evidence frames. |
 | **Capture report** | A plain-language report of the whole capture, in nine sections: at a glance, an optional AI summary, who communicated with whom, protocols and what they do, a timeline of activity, every HTTP transaction explained, encrypted traffic, notable findings, and a glossary. Each section has an **Evidence** expander with the frames it is based on. The report works without an API key; with a key, **Generate plain-language summary** adds a short AI-written overview. |
 
@@ -73,8 +80,9 @@ captures used for the assignment are in `captures/`.
 ┌──────────────────────────────────────────────────────────────────┐
 │                        app.py  (Streamlit UI)                    │
 │  Sidebar: file upload · capture info     Tabs: Overview │ HTTP   │
-│                                          transactions │ Ask AI │ │
-│                                          HTTP vs HTTPS           │
+│                                          transactions │ Flows │  │
+│                                          Ask AI │ HTTP vs HTTPS  │
+│                                          │ Capture report        │
 └──────────┬───────────────────────┬────────────────────┬──────────┘
            │                       │                    │
            ▼                       ▼                    ▼
@@ -100,7 +108,15 @@ captures used for the assignment are in `captures/`.
 | `analysis.py` | Pure functions (no file access, no UI): summary, endpoints, protocols, charts data, request/response matching, transaction details, the AI query functions and the HTTP vs HTTPS report. |
 | `ai_assistant.py` | Groq client, tool definitions, the tool-calling loop, the Evidence table and the citation check. Also writes the Capture report's optional AI summary. |
 | `report.py` | The Capture report: pure functions that collect the report's facts (with evidence) from `analysis.py`, a protocol glossary, and fixed sentence templates that turn the facts into readable text. No parsing of its own. |
-| `config.py` | Constants: tshark field lists, display limits, chart palette, model defaults. |
+| `config.py` | Constants: tshark field lists, display limits, chart palette, model defaults, and (V2) TCP flag bits, system ports and the 30-packet window. |
+| `flows.py` (V2) | Splits the packets into flows, decides the client and server of each flow, and adds each packet's direction. Builds the flow table. |
+| `features.py` (V2) | The flow features: basic (Section 12) and extra (Section 13). Pure functions over one flow's packets. |
+| `flow_queries.py` (V2) | The two AI query functions for flows (`list_flows`, `get_flow_features`), in the same result + evidence format as `analysis.py`. |
+
+In Version 2 the parser's packet pass also extracts `tcp.flags`, `tcp.len` and
+`tcp.payload`. They are added as three new columns, so no Version 1 column changed.
+The UI calls `flows.py` and `features.py` from a new **Flows** tab. Both the UI and
+the AI read the same feature functions, so their numbers always match.
 
 **Why tshark?** tshark uses the same dissectors as Wireshark, so frame numbers,
 TCP reassembly and HTTP parsing are identical to what was seen manually in
@@ -128,9 +144,9 @@ reassembled. These are the frames Wireshark labels as HTTP.
 ## How the AI is grounded and how evidence is produced
 
 - The model **never** receives the capture file, packet bytes or the packet table.
-  It can only call eight tools (for example `get_slowest_transactions` or
-  `get_stream_summary`). Each tool runs a deterministic function in `analysis.py`
-  and returns JSON with a `result` and an `evidence` list of frames, timestamps and
+  It can only call ten tools (for example `get_slowest_transactions`,
+  `get_stream_summary`, or in V2 `list_flows` and `get_flow_features`). Each tool runs
+  a deterministic function in `analysis.py` or `flow_queries.py` and returns JSON with a `result` and an `evidence` list of frames, timestamps and
   short descriptions.
 - The **Evidence** table under each answer is built by the program from those tool
   results, not from the model's text.
@@ -139,6 +155,71 @@ reassembled. These are the frames Wireshark labels as HTTP.
   "Unverified reference: frame N".
 - The model runs with `temperature=0` and at most 5 tool-call rounds per question.
   The system prompt is recorded in `docs/AI_USAGE.md`.
+
+## Flow analysis (V2)
+
+Version 2 analyzes any traffic, not only HTTP. It was built for the Assignment 2
+captures: a JSON-over-TCP client, caching proxy (port 5554) and server (port 5555),
+recorded on a loopback interface together with unrelated background traffic.
+
+### Flows, clients and direction (Section 11)
+
+- **Flow:** one TCP stream or one UDP stream, as numbered by Wireshark (`tcp.stream`,
+  `udp.stream`). Wireshark builds these from the 5-tuple (addresses, ports,
+  protocol). It also starts a new stream when a closed connection is reopened with
+  the same ports, which a plain 5-tuple cannot tell apart. In `scenario3` the proxy's
+  five refused attempts all reuse client port 49688, and they are five separate flows.
+  Flow IDs look like `TCP-6`.
+- **Client and server**, decided by the first rule that applies (shown in the table
+  as "Client decided by"):
+  1. **SYN sender:** the side that sent a SYN without ACK opened the connection.
+  2. **Port numbers:** without a handshake in the capture, the server is the side with
+     the lower port. Servers listen on fixed low ports, clients get high random ports.
+  3. **First sender:** with equal ports (for example mDNS 5353 ↔ 5353), the side that
+     sent the first packet.
+- **Direction:** Client → Server = **+1**, Server → Client = **−1**.
+- **Finding the system's flows:** a busy capture has dozens of flows. The Flows tab
+  shows only flows on ports 5554/5555 by default, and filters by TCP/UDP. Any column
+  can be sorted.
+
+### Basic features (Section 12)
+
+Computed on the **first 30 packets** of the flow:
+
+| Feature | Definition |
+|---|---|
+| Packet sizes | Frame length of each packet (link-layer header included; 4 bytes on a loopback capture). |
+| Directions | +1 / −1 for each packet. |
+| IAT | Seconds since the previous packet; 0 for the first packet. |
+| Packets per direction | Count of +1 and −1 packets. |
+| Bytes per direction | Sum of frame lengths per direction. |
+| Duration | Time of the last packet minus the first, within the 30 packets. |
+
+**Fewer than 30 packets:** the three per-packet vectors are padded with **0** up to
+length 30, so every flow has vectors of the same length. 0 can never be a real size
+or direction (±1), so padding is easy to recognize. The real number of packets is
+kept as `window_packet_count`.
+
+### Extra features (Section 13)
+
+Computed on the **whole flow**, because they describe the whole conversation: a
+long connection's end, or a late repeated request, would be missed in the first 30
+packets. The four application-layer features read the JSON messages (one per line,
+ending with `\n`) of the Assignment 2 protocol. This works because that traffic is
+not encrypted. On encrypted or other traffic no line parses as JSON, so they are 0,
+and the two metadata features (5 and 6) still apply.
+
+| # | Feature | What it describes | Why it helps classify traffic |
+|---|---|---|---|
+| 1 | Application messages per direction | Number of JSON requests and responses. Packets with no data (handshake, ACK, FIN) are not counted. | Separates one-shot connections (proxy → server: 1 request) from long interactive sessions (client → proxy: several). |
+| 2 | Repeated requests | Requests identical to an earlier one in the flow, using the proxy's cache key (mode + stripped expression or prompt). | Repetitive traffic is typical of automated or polling clients, and it is what makes caching worthwhile. |
+| 3 | Cache hits | Responses with `proxy_cache: true` (answered by the proxy) or `from_cache: true` (answered from the server's own cache). | Shows whether a proxy saved a trip to the server. Cached answers are faster and look different from computed ones. |
+| 4 | Error responses and codes | Responses with `"ok": false`, counted per error code. | Separates healthy flows from failing ones and names the cause, e.g. `SERVER_UNAVAILABLE` in scenario 3. |
+| 5 | Direction changes | How often the sender switches between client and server, packet by packet. | Request/response protocols switch often; downloads and streaming rarely. It is pure metadata, so it also works on encrypted traffic. |
+| 6 | Connection end | Normal close (FIN), reset (RST), refused (SYN answered by RST), still open, or not TCP. | Refused connections reveal a server that is down (scenario 3). Resets often indicate errors. |
+
+The **Application data** expander under the features lists every packet's JSON
+payload, so each application feature can be checked against the capture.
 
 ## Creativity (R35)
 
@@ -183,6 +264,13 @@ How the report is built:
 - Very large captures parse slowly, because tshark reads the file three times.
   Each tshark call has a 120-second limit.
 - Times are shown in this computer's local time zone, as Wireshark does.
+- (V2) Flows are TCP and UDP streams only. Other traffic (ARP, ICMP) is not part of
+  any flow.
+- (V2) The application features understand only the Assignment 2 JSON protocol. TCP
+  retransmissions are not removed before the messages are read, so a retransmitted
+  message would be counted twice (none occur in the Assignment 2 captures).
+- (V2) The client and server roles for the AI (`system_role`) are decided from the
+  ports 5554/5555 of the Assignment 2 system.
 
 ## Security
 

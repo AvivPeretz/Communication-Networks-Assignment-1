@@ -39,7 +39,35 @@ PACKET_FIELDS: list[str] = [
     "ip.src", "ip.dst", "ipv6.src", "ipv6.dst",
     "tcp.srcport", "tcp.dstport", "udp.srcport", "udp.dstport",
     "tcp.stream", "udp.stream",
+    # V2 (flow analysis): TCP flags show the handshake (SYN) and the teardown
+    # (FIN / RST); tcp.len and tcp.payload give the application data that the
+    # segment carries, without the link, IP and TCP headers.
+    "tcp.flags", "tcp.len", "tcp.payload",
 ]
+
+# --- V2: TCP flag bits (values of the `tcp.flags` field) -------------------------------
+# A packet has a flag when (tcp_flags & FLAG) != 0. For example 0x0012 = SYN + ACK.
+
+TCP_FLAG_FIN = 0x01
+TCP_FLAG_SYN = 0x02
+TCP_FLAG_RST = 0x04
+TCP_FLAG_PSH = 0x08
+TCP_FLAG_ACK = 0x10
+
+# --- V2: flow analysis -----------------------------------------------------------------
+
+# Ports of our Assignment 2 system: the proxy listens on 5554 and the server on 5555.
+# The Flows tab uses them to hide the unrelated traffic that loopback captures contain.
+SYSTEM_PORTS: frozenset[int] = frozenset({5554, 5555})
+
+# Direction labels for the per-packet direction feature (Section 12 of Assignment 2).
+DIRECTION_CLIENT_TO_SERVER = 1
+DIRECTION_SERVER_TO_CLIENT = -1
+
+# Section 12: features look at the first N packets of a flow. Shorter flows are padded
+# with PADDING_VALUE so every flow gives vectors of the same length.
+FEATURE_WINDOW_PACKETS = 30
+PADDING_VALUE = 0
 
 HTTP_FIELDS: list[str] = [
     "frame.number", "frame.time_epoch", "frame.time_relative",

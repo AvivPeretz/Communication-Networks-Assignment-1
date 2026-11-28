@@ -6,6 +6,7 @@ are identical to what the user saw in Wireshark when answering Parts A and B.
 
 Three read-only passes are made over the file (Section 5 of the specification):
   1. every packet, as tab-separated fields  -> ParsedCapture.packets
+     (V2 adds the TCP flags and payload columns used for flow analysis)
   2. HTTP messages, as JSON (two-pass)      -> ParsedCapture.http_packets
   3. TLS records and handshakes, as JSON    -> ParsedCapture.tls_packets
 """
@@ -193,6 +194,20 @@ def _to_float(values: pd.Series) -> pd.Series:
     return pd.to_numeric(values.replace("", None), errors="coerce").astype("float64")
 
 
+def _hex_to_nullable_int(values: pd.Series) -> pd.Series:
+    """Convert hex strings such as "0x0012" to a nullable integer column ("" becomes <NA>)."""
+    return values.map(lambda text: int(text, 16) if text else None).astype("Int64")
+
+
+def _hex_to_bytes(hex_text: str) -> bytes:
+    """Convert tshark's hex dump of a payload ("7b226d...0a") to raw bytes (b"" if empty)."""
+    try:
+        return bytes.fromhex(hex_text)
+    except ValueError:
+        # Defensive: an unexpected format is treated as "no payload" rather than crashing.
+        return b""
+
+
 def _first_non_empty(*columns: pd.Series) -> pd.Series:
     """Row by row, take the first column that has a value (used for IPv4/IPv6/MAC)."""
     result = columns[0].copy()
@@ -304,6 +319,13 @@ def _build_packets_frame(raw: pd.DataFrame) -> pd.DataFrame:
         "dst_port": _to_nullable_int(_first_non_empty(raw["tcp.dstport"], raw["udp.dstport"])),
         "tcp_stream": _to_nullable_int(raw["tcp.stream"]),
         "udp_stream": _to_nullable_int(raw["udp.stream"]),
+        # V2 columns for flow analysis (all <NA> / 0 / b"" for non-TCP frames):
+        # tcp_flags is the flag byte as an int (see config.TCP_FLAG_*),
+        # tcp_payload_len is the number of application bytes in the segment,
+        # tcp_payload holds those bytes (for our system, the JSON messages).
+        "tcp_flags": _hex_to_nullable_int(raw["tcp.flags"]),
+        "tcp_payload_len": _to_nullable_int(raw["tcp.len"]).fillna(0),
+        "tcp_payload": raw["tcp.payload"].map(_hex_to_bytes),
     })
     column_protocol = raw["_ws.col.protocol"]
     derived_protocol = raw["frame.protocols"].map(_protocol_from_frame_protocols)

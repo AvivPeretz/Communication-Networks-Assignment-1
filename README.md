@@ -1,19 +1,27 @@
-# Communication Networks — Assignment 1, Part C: PCAP Dashboard
+# Communication Networks — PCAP Dashboard (Assignment 1 and Assignment 2, Part C)
 
 A local web dashboard that reads a Wireshark capture file (`.pcap` / `.pcapng`),
 extracts the traffic details itself, and reproduces the answers from Parts A and B
 of the assignment automatically. Every answer shows where it came from, as frame
 numbers and timestamps.
 
+- **Version 1** (Assignment 1, Part C) is marked by the git tag `v1`.
+- **Version 2** (Assignment 2, Part C) extends it with general traffic analysis. It
+  splits a capture into flows (connections), identifies each flow's client and server,
+  and extracts features from each flow: the first 30 packets' sizes, directions and
+  timing, plus application-layer features such as requests, cache hits and errors.
+  `git diff v1` shows everything Version 2 added.
+
 ## What it does
 
-The dashboard has five tabs:
+The dashboard has six tabs:
 
 | Tab | What it shows |
 |---|---|
 | **Overview** | Packet count, start and end time, duration, top endpoints, protocols, and two charts. |
 | **HTTP transactions** | Every HTTP request matched with its response: method, host, URI, addresses, ports, status, response time and frame numbers. Select a row for full details: headers, parameters, TCP reassembly, body, and Follow HTTP Stream. |
-| **Ask AI** | Ask questions in plain English, for example "Which request was the slowest?". Answers come with the frames they are based on. |
+| **Flows** (V2) | Every flow of the capture with its client, server, times, packets and bytes. Select a flow to see its basic and extra features. |
+| **Ask AI** | Ask questions in plain English, for example "Which request was the slowest?" or "Which flow had a cache hit?". Answers come with the frames they are based on. |
 | **HTTP vs HTTPS** | What an observer can and cannot see when traffic is encrypted. |
 | **Capture report** | A plain-language report of the whole capture, with evidence for every statement and an optional AI summary. |
 
@@ -25,7 +33,9 @@ The dashboard has five tabs:
 2. **Analysis.** Plain Python functions compute every number. Requests are matched to
    responses by the project's own logic: within each TCP connection, each response
    belongs to the oldest unanswered request. Each pair is then checked against
-   Wireshark's own pairing ("Matches Wireshark").
+   Wireshark's own pairing ("Matches Wireshark"). In V2, packets are grouped into
+   flows by Wireshark's stream number. The client is the side that sent the SYN, and
+   features are computed per flow.
 3. **AI.** The AI (Groq) never sees the capture file. It can only call fixed functions
    that return extracted data together with evidence frames. Any frame the AI mentions
    that is not in that evidence is flagged as "Unverified reference".

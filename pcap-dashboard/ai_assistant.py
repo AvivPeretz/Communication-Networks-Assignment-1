@@ -2,7 +2,7 @@
 
 The model never sees the capture file, packet bytes or the packet table. It can only
 call the tools defined here; each tool runs a pure query function from analysis.py
-and returns JSON containing a `result` and the `evidence` frames it was derived from.
+(V2 flow tools: flow_queries.py) and returns JSON containing a `result` and the `evidence` frames it was derived from.
 The Evidence table shown to the user is built from those tool results, not from the
 model's text, and every frame number the model cites is checked against it.
 """
@@ -21,6 +21,7 @@ from dotenv import load_dotenv
 
 import analysis
 import config
+import flow_queries
 import report
 from pcap_parser import ParsedCapture
 
@@ -29,7 +30,7 @@ from pcap_parser import ParsedCapture
 # printed, logged or stored anywhere else.
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
-# Section 8.3: used verbatim.
+# Section 8.3: rules 1-7 are the V1 prompt, verbatim; rules 8-9 were added in V2 for flows.
 SYSTEM_PROMPT = """You are a network traffic analyst assistant inside a PCAP dashboard.
 You answer questions about ONE loaded capture file, using ONLY the data returned by the provided tools.
 
@@ -40,7 +41,9 @@ Rules:
 4. Report times exactly as returned. Response times are in milliseconds unless stated otherwise.
 5. Be concise: a direct answer first, then at most three short supporting sentences.
 6. If the question is ambiguous (e.g., which stream or which host), state the assumption you made.
-7. Answer in English."""
+7. Answer in English.
+8. For questions about flows, connections, clients and servers, packet directions or flow features (sizes, IAT, bytes per direction, requests, cache hits, errors, how a connection ended), use list_flows and get_flow_features.
+9. Ports 5554 (proxy) and 5555 (server) belong to the Assignment 2 system; other flows are unrelated background traffic."""
 
 STEP_LIMIT_MESSAGE = "The question could not be answered within the allowed number of steps."
 MISSING_KEY_MESSAGE = "Add GROQ_API_KEY to the .env file to enable questions."
@@ -157,6 +160,29 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "server name (Host or TLS SNI), TLS version, and whether HTTP method, URI, headers and body are visible.",
         {}, [],
     ),
+    # --- V2: flow analysis (Assignment 2, Sections 11-13) ---
+    _function_schema(
+        "list_flows",
+        "List the flows (connections) of the capture: flow ID, client and server address:port, start and end "
+        "time, duration, packets, bytes, and per flow the number of JSON requests/responses, cache hits, "
+        "error responses and how the connection ended. By default only flows of the Assignment 2 system "
+        "(ports 5554/5555) are listed when the capture has any.",
+        {
+            "only_system": {"type": ["boolean", "null"], "description": "true = only ports 5554/5555; false = all flows; null = automatic."},
+            "transport": {"type": ["string", "null"], "description": "TCP or UDP."},
+            "port": {"type": ["integer", "null"], "description": "Only flows where the client or the server uses this port."},
+        },
+        [],
+    ),
+    _function_schema(
+        "get_flow_features",
+        "All features of one flow: summary (client, server, times, packets, bytes); basic features of the first "
+        "30 packets (packet sizes, directions +1/-1, inter-arrival times, packets and bytes per direction, "
+        "duration); extra features of the whole flow (JSON message counts, repeated requests, proxy/server "
+        "cache hits, error responses and codes, direction changes, connection end).",
+        {"flow_id": {"type": "string", "description": "Flow ID as returned by list_flows, e.g. 'TCP-6'."}},
+        ["flow_id"],
+    ),
 ]
 
 
@@ -168,6 +194,15 @@ def _optional_text(value: Any) -> str | None:
 def _optional_integer(value: Any) -> int | None:
     """Accept an integer argument from the model, which sometimes sends it as a string."""
     return int(value) if value not in (None, "") else None
+
+
+def _optional_bool(value: Any) -> bool | None:
+    """Accept a boolean argument from the model, which sometimes sends "true"/"false" as text."""
+    if value in (None, ""):
+        return None
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return bool(value)
 
 
 # Maps each tool name to the analysis function that implements it.
@@ -196,6 +231,16 @@ TOOL_FUNCTIONS: dict[str, Callable[[AnalysisContext, dict[str, Any]], dict[str, 
     ),
     "get_http_vs_https_visibility": lambda context, arguments: analysis.query_http_vs_https_visibility(
         context.capture, context.comparison_capture,
+    ),
+    # V2: flow analysis
+    "list_flows": lambda context, arguments: flow_queries.query_list_flows(
+        context.capture,
+        only_system=_optional_bool(arguments.get("only_system")),
+        transport=_optional_text(arguments.get("transport")),
+        port=_optional_integer(arguments.get("port")),
+    ),
+    "get_flow_features": lambda context, arguments: flow_queries.query_flow_features(
+        context.capture, arguments["flow_id"],
     ),
 }
 

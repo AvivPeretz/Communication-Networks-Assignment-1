@@ -1,7 +1,8 @@
 """Streamlit entry point for the PCAP Dashboard (UI only, no parsing logic).
 
 This module only arranges widgets. Parsing lives in pcap_parser.py, every number
-comes from analysis.py, and the AI lives in ai_assistant.py.
+comes from analysis.py (V2 flow numbers: flows.py and features.py), and the AI lives
+in ai_assistant.py.
 """
 
 from __future__ import annotations
@@ -20,6 +21,8 @@ import streamlit as st
 import ai_assistant
 import analysis
 import config
+import features
+import flows
 import pcap_parser
 import report
 from pcap_parser import CaptureParseError, ParsedCapture
@@ -321,6 +324,210 @@ def render_transaction_details(
             st.code(load_followed_stream(sha256, stream_id, file_path, tshark_path), language=None, wrap_lines=True)
 
 
+# --- Flows tab (V2: Assignment 2, Sections 11-13) ---------------------------------------
+
+DIRECTION_LABELS = {
+    config.DIRECTION_CLIENT_TO_SERVER: "Client → Server",
+    config.DIRECTION_SERVER_TO_CLIENT: "Server → Client",
+}
+FLOW_DEFINITION_TEXT = (
+    "A flow is one connection: one TCP stream or one UDP stream as numbered by Wireshark "
+    "(built from addresses, ports and protocol). The client is the side that sent the first SYN; "
+    "without a handshake, the side with the higher port; with equal ports, the first sender. "
+    "Direction: Client → Server = +1, Server → Client = −1."
+)
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def load_flow_table(sha256: str, _capture: ParsedCapture) -> pd.DataFrame:
+    """Build the flow table once per file (the cache key is its SHA-256)."""
+    return flows.build_flow_table(_capture.packets)
+
+
+def build_flow_display_table(flow_table: pd.DataFrame) -> pd.DataFrame:
+    """The flow table with readable column names and formatted times, for display."""
+    return pd.DataFrame({
+        "Flow": flow_table["flow_id"],
+        "Client": flow_table["client_addr"],
+        "Client port": flow_table["client_port"],
+        "Server": flow_table["server_addr"],
+        "Server port": flow_table["server_port"],
+        "Start": flow_table["start_time"].map(analysis.format_timestamp),
+        "End": flow_table["end_time"].map(analysis.format_timestamp),
+        "Duration (s)": flow_table["duration_s"],
+        "Packets": flow_table["packet_count"],
+        "Bytes": flow_table["total_bytes"],
+        "Protocols": flow_table["protocols"],
+        "Client decided by": flow_table["client_rule"],
+    })
+
+
+def build_packet_vector_table(flow_packets: pd.DataFrame, basic: dict) -> pd.DataFrame:
+    """One row per position 1-30 with the Section 12 vectors; padded rows are labelled."""
+    real_count = basic["window_packet_count"]
+    frames = flow_packets["frame_number"].head(real_count).tolist()
+    return pd.DataFrame({
+        "#": range(1, config.FEATURE_WINDOW_PACKETS + 1),
+        "Frame": [str(frame) for frame in frames] + ["padding"] * (config.FEATURE_WINDOW_PACKETS - real_count),
+        "Size (bytes)": basic["packet_sizes"],
+        "Direction": basic["packet_directions"],
+        "IAT (s)": basic["inter_arrival_times"],
+    })
+
+
+def build_packet_size_chart(flow_packets: pd.DataFrame, real_count: int) -> go.Figure:
+    """Bar per packet: height = size, drawn up for Client → Server and down for Server → Client."""
+    window = flow_packets.head(real_count)
+    chart_data = pd.DataFrame({
+        "Packet": range(1, real_count + 1),
+        "Size (bytes)": window["length"] * window["direction"],
+        "Direction": window["direction"].map(DIRECTION_LABELS),
+        "Frame": window["frame_number"],
+    })
+    figure = px.bar(
+        chart_data, x="Packet", y="Size (bytes)", color="Direction", hover_data=["Frame"],
+        template=config.PLOTLY_TEMPLATE,
+        color_discrete_map={
+            DIRECTION_LABELS[config.DIRECTION_CLIENT_TO_SERVER]: config.CHART_PALETTE[0],
+            DIRECTION_LABELS[config.DIRECTION_SERVER_TO_CLIENT]: config.CHART_PALETTE[1],
+        },
+    )
+    figure.update_layout(margin={"l": 0, "r": 0, "t": 10, "b": 0}, legend_title_text="Direction")
+    figure.update_yaxes(title_text="Size (bytes), negative = Server → Client")
+    return figure
+
+
+def format_extra_feature(name: str, value: object) -> str:
+    """Turn one Section 13 feature value into a short readable string."""
+    if name == "message_counts":
+        requests, responses = value["client_to_server"], value["server_to_client"]
+        return f"{requests} request{'s' if requests != 1 else ''}, {responses} response{'s' if responses != 1 else ''}"
+    if name == "cache_hits":
+        return f"proxy cache: {value['proxy_cache_hits']}, server cache: {value['server_cache_hits']}"
+    if name == "error_responses":
+        codes = ", ".join(f"{code} ×{count}" for code, count in value["error_codes"].items())
+        return f"{value['error_count']} ({codes})" if codes else "0"
+    return str(value)
+
+
+def build_payload_table(flow_packets: pd.DataFrame) -> pd.DataFrame:
+    """Packets that carry application data, with the payload shown as text (the evidence
+    behind the application-layer features)."""
+    with_data = flow_packets[flow_packets["tcp_payload"].map(len) > 0]
+    return pd.DataFrame({
+        "Frame": with_data["frame_number"],
+        "Direction": with_data["direction"].map(DIRECTION_LABELS),
+        "Payload": with_data["tcp_payload"].map(lambda data: data.decode("utf-8", errors="replace").rstrip("\n")),
+    })
+
+
+def render_flow_details(capture: ParsedCapture, flow: pd.Series) -> None:
+    """Section 11 summary, Section 12 basic features and Section 13 extra features of one flow."""
+    flow_packets = flows.get_flow_packets(capture.packets, flow["flow_id"])
+    basic = features.basic_features(flow_packets)
+    extra = features.extra_features(flow_packets)
+
+    st.subheader(f"Flow {flow['flow_id']}")
+    show_key_values([
+        ("Client", f"{flow['client_addr']}:{flow['client_port']}"),
+        ("Server", f"{flow['server_addr']}:{flow['server_port']}"),
+        ("Client decided by", flow["client_rule"]),
+        ("Start time", analysis.format_timestamp(flow["start_time"])),
+        ("End time", analysis.format_timestamp(flow["end_time"])),
+        ("Duration (s)", f"{flow['duration_s']:.6f}"),
+        ("Packets", flow["packet_count"]),
+        ("Bytes", f"{flow['total_bytes']:,}"),
+    ])
+
+    st.markdown("#### Basic features (first 30 packets)")
+    real_count = basic["window_packet_count"]
+    st.caption(
+        f"Computed on the first {real_count} of {flow['packet_count']} packets. "
+        + (f"The remaining {config.FEATURE_WINDOW_PACKETS - real_count} positions are padded with 0. "
+           if real_count < config.FEATURE_WINDOW_PACKETS else "")
+        + "Size = frame length; the first packet's IAT is 0."
+    )
+    totals = pd.DataFrame({
+        "Direction": [DIRECTION_LABELS[config.DIRECTION_CLIENT_TO_SERVER], DIRECTION_LABELS[config.DIRECTION_SERVER_TO_CLIENT]],
+        "Packets": [basic["packets_per_direction"]["client_to_server"], basic["packets_per_direction"]["server_to_client"]],
+        "Bytes": [basic["bytes_per_direction"]["client_to_server"], basic["bytes_per_direction"]["server_to_client"]],
+    })
+    totals_column, duration_column = st.columns([3, 1])
+    with totals_column:
+        st.dataframe(totals, hide_index=True, width="stretch")
+    duration_column.metric("Duration (first 30 packets)", f"{basic['duration_s']:.6f} s")
+
+    st.plotly_chart(build_packet_size_chart(flow_packets, real_count), width="stretch", theme=None)
+    with st.expander("Packet vectors: size, direction and IAT of each of the 30 positions"):
+        st.dataframe(
+            build_packet_vector_table(flow_packets, basic), hide_index=True, width="stretch",
+            column_config={"IAT (s)": st.column_config.NumberColumn(format="%.6f")},
+        )
+
+    st.markdown("#### Extra features (whole flow)")
+    st.table(pd.DataFrame([
+        {"Feature": label, "Value": format_extra_feature(name, extra[name]), "What it describes": description}
+        for name, (label, description) in features.EXTRA_FEATURE_DESCRIPTIONS.items()
+    ]).set_index("Feature"))
+
+    payloads = build_payload_table(flow_packets)
+    with st.expander(f"Application data ({len(payloads)} packets with payload)"):
+        if payloads.empty:
+            st.caption("No packet in this flow carries application data.")
+        else:
+            st.dataframe(payloads, hide_index=True, width="stretch")
+
+
+def render_flows_tab(capture: ParsedCapture, sha256: str) -> None:
+    """Flow selector with filters (Section 11) and the features of the selected flow."""
+    flow_table = load_flow_table(sha256, capture)
+    if flow_table.empty:
+        st.markdown("This capture has no TCP or UDP flows.")
+        return
+    st.caption(FLOW_DEFINITION_TEXT)
+
+    has_system_flows = bool(flow_table["is_system_flow"].any())
+    filter_column, transport_column = st.columns([2, 1])
+    only_system = filter_column.checkbox(
+        "Only our system's flows (port 5554 proxy / 5555 server)",
+        value=has_system_flows, key=f"flows_only_system_{sha256}",
+    )
+    transport = transport_column.radio(
+        "Transport", ["All", "TCP", "UDP"], horizontal=True, key=f"flows_transport_{sha256}",
+    )
+
+    shown = flow_table
+    if only_system:
+        shown = shown[shown["is_system_flow"]]
+    if transport != "All":
+        shown = shown[shown["transport"] == transport]
+    shown = shown.reset_index(drop=True)
+
+    st.markdown(f"{len(shown)} of {len(flow_table)} flows shown. Click a column header to sort.")
+    if shown.empty:
+        st.caption("No flow matches these filters.")
+        return
+
+    selection_event = st.dataframe(
+        build_flow_display_table(shown), hide_index=True, width="stretch",
+        on_select="rerun", selection_mode="single-row",
+        # The key includes the filters, so changing a filter clears a stale selection.
+        key=f"flow_table_{sha256}_{only_system}_{transport}",
+        column_config={
+            "Client port": st.column_config.NumberColumn(format="%d", width="small"),
+            "Server port": st.column_config.NumberColumn(format="%d", width="small"),
+            "Duration (s)": st.column_config.NumberColumn(format="%.6f", width="small"),
+            "Packets": st.column_config.NumberColumn(width="small"),
+            "Bytes": st.column_config.NumberColumn(width="small"),
+        },
+    )
+    selected_rows = selection_event.selection.rows
+    if not selected_rows:
+        st.caption("Select a flow to view its summary and features.")
+        return
+    render_flow_details(capture, shown.iloc[selected_rows[0]])
+
+
 # --- HTTP vs HTTPS tab (R35) ------------------------------------------------------------
 
 
@@ -507,14 +714,14 @@ def render_report_tab(capture: ParsedCapture, sha256: str) -> None:
 
 
 def main() -> None:
-    """Render the sidebar and, once a capture is loaded, the five tabs."""
+    """Render the sidebar and, once a capture is loaded, the six tabs."""
     st.set_page_config(page_title="PCAP Dashboard", layout="wide")
     st.markdown(PAGE_CSS, unsafe_allow_html=True)
     tshark_path, version_label = detect_parser()
 
     with st.sidebar:
         st.title("PCAP Dashboard")
-        st.caption("Version 1")
+        st.caption("Version 2")
         uploaded_file = st.file_uploader("Upload capture", type=CAPTURE_FILE_TYPES)
         file_info_area = st.container()
         st.divider()
@@ -549,14 +756,16 @@ def main() -> None:
     for warning in capture.warnings:
         show_notice(f"**Note:** {warning}")
 
-    overview_tab, transactions_tab, ask_tab, comparison_tab, report_tab = st.tabs(
-        ["Overview", "HTTP transactions", "Ask AI", "HTTP vs HTTPS", "Capture report"]
+    overview_tab, transactions_tab, flows_tab, ask_tab, comparison_tab, report_tab = st.tabs(
+        ["Overview", "HTTP transactions", "Flows", "Ask AI", "HTTP vs HTTPS", "Capture report"]
     )
     transactions = analysis.match_transactions(capture.http_packets)
     with overview_tab:
         render_overview_tab(capture)
     with transactions_tab:
         render_transactions_tab(capture, transactions, file_path, tshark_path, sha256)
+    with flows_tab:
+        render_flows_tab(capture, sha256)
     # The comparison tab is filled before the Ask AI tab so the AI can also see the
     # second capture. Tabs are displayed in the order declared above, not this order.
     with comparison_tab:
