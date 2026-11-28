@@ -9,3 +9,9 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .DS_Store
+
+pcap-dashboard.zip
+EX2_CONTEXT_FOR_DASHBOARD_SESSION.md
+# Local files that do not belong in the repo: the Assignment 1 submission ZIP and session notes.
+pcap-dashboard.zip
+EX2_CONTEXT_FOR_DASHBOARD_SESSION.md
