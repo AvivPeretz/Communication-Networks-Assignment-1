@@ -39,7 +39,20 @@ PACKET_FIELDS: list[str] = [
     "ip.src", "ip.dst", "ipv6.src", "ipv6.dst",
     "tcp.srcport", "tcp.dstport", "udp.srcport", "udp.dstport",
     "tcp.stream", "udp.stream",
+    # V2 (flow analysis): TCP flags show the handshake (SYN) and the teardown
+    # (FIN / RST); tcp.len and tcp.payload give the application data that the
+    # segment carries, without the link, IP and TCP headers.
+    "tcp.flags", "tcp.len", "tcp.payload",
 ]
+
+# --- V2: TCP flag bits (values of the `tcp.flags` field) -------------------------------
+# A packet has a flag when (tcp_flags & FLAG) != 0. For example 0x0012 = SYN + ACK.
+
+TCP_FLAG_FIN = 0x01
+TCP_FLAG_SYN = 0x02
+TCP_FLAG_RST = 0x04
+TCP_FLAG_PSH = 0x08
+TCP_FLAG_ACK = 0x10
 
 HTTP_FIELDS: list[str] = [
     "frame.number", "frame.time_epoch", "frame.time_relative",
