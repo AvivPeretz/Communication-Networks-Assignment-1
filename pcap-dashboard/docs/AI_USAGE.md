@@ -14,6 +14,9 @@ This file documents how AI is used in the project: by the dashboard at run time
 
 ### System prompt (used verbatim, defined in `ai_assistant.py`)
 
+Rules 1–7 are the Version 1 prompt. Rules 8–9 were added in Version 2, so the model
+uses the flow tools and knows which ports belong to the Assignment 2 system.
+
 ```
 You are a network traffic analyst assistant inside a PCAP dashboard.
 You answer questions about ONE loaded capture file, using ONLY the data returned by the provided tools.
@@ -26,11 +29,13 @@ Rules:
 5. Be concise: a direct answer first, then at most three short supporting sentences.
 6. If the question is ambiguous (e.g., which stream or which host), state the assumption you made.
 7. Answer in English.
+8. For questions about flows, connections, clients and servers, packet directions or flow features (sizes, IAT, bytes per direction, requests, cache hits, errors, how a connection ended), use list_flows and get_flow_features.
+9. Ports 5554 (proxy) and 5555 (server) belong to the Assignment 2 system; other flows are unrelated background traffic.
 ```
 
 ### Tools available to the model
 
-Each tool runs a deterministic function in `analysis.py` and returns
+Each tool runs a deterministic function in `analysis.py` (V2 flow tools: `flow_queries.py`) and returns
 `{"result": ..., "evidence": [{"frame", "timestamp", "relative_time_s", "detail"}, ...]}`.
 
 | Tool | Arguments | Returns |
@@ -43,6 +48,14 @@ Each tool runs a deterministic function in `analysis.py` and returns
 | `get_transaction_details` | `transaction_id` | Request line, headers, User-Agent, parameters and their location, response status, Server, Content-Type, Content-Length, TCP reassembly, body preview. |
 | `get_stream_summary` | `stream_id` | Endpoints, packet count, first/last frame, duration, bytes and the stream's transactions. |
 | `get_http_vs_https_visibility` | none | The HTTP vs HTTPS visibility report for the loaded capture(s). |
+| `list_flows` (V2) | `only_system`, `transport`, `port` (all optional) | The capture's flows (at most 20 listed). Each has client, server, times, packets, bytes, its role in the system (client ↔ proxy, proxy ↔ server, client ↔ server), JSON message counts, cache hits, errors and how it ended. Evidence: the first frame of each flow. |
+| `get_flow_features` (V2) | `flow_id` (e.g. `TCP-6`) | One flow's summary, basic features (first 30 packets) and extra features, with the feature descriptions. Evidence: the SYN, every packet carrying a JSON message (with a preview), FIN/RST packets, and the first and last frame. |
+
+The V2 flow results also include short definitions (what a flow is, how the client is
+decided, the direction convention and the padding), so answers can explain how a number
+was obtained. During development, a live test showed the model calling the proxy → server
+connections "client → server", because the data did not say who port 65121 is. The
+`system_role` field was added so it can tell the proxy and the client apart.
 
 ### Evidence and citation check
 
@@ -96,6 +109,12 @@ The code was written with Claude Code (Anthropic), following the specification i
 
 1. *(Add the prompt that started the implementation.)*
 2. *(Add any follow-up prompts, corrections or reviews.)*
+
+Version 2 (Assignment 2, Part C):
+
+1. *(Add the prompt that started Version 2, e.g. reading the context file and confirming the proposals.)*
+2. *(Add the prompts that set the decisions: flow definition, client rule, padding, the 6 extra features.)*
+3. *(Add the prompts for each implementation step and any corrections.)*
 
 ### What was checked by hand
 
