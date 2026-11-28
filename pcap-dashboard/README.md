@@ -154,7 +154,7 @@ reassembled. These are the frames Wireshark labels as HTTP.
   compared with the evidence frames. A frame that no tool returned is flagged as
   "Unverified reference: frame N".
 - The model runs with `temperature=0` and at most 5 tool-call rounds per question.
-  The system prompt is recorded in `docs/AI_USAGE.md`.
+  The system prompt is `SYSTEM_PROMPT` in `ai_assistant.py`.
 
 ## Flow analysis (V2)
 

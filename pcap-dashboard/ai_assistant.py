@@ -408,7 +408,7 @@ def answer_question(
 
 # --- Capture report: optional plain-language summary --------------------------------------
 
-# Used verbatim (also recorded in docs/AI_USAGE.md).
+# Used verbatim.
 NARRATIVE_SYSTEM_PROMPT = """You write a short plain-language summary of a network capture for a non-expert reader.
 You receive a JSON object of facts that were extracted deterministically from the capture. It is your ONLY source of information.
 

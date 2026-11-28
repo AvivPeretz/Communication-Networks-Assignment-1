@@ -10,8 +10,9 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 
-pcap-dashboard.zip
-EX2_CONTEXT_FOR_DASHBOARD_SESSION.md
 # Local files that do not belong in the repo: the Assignment 1 submission ZIP and session notes.
 pcap-dashboard.zip
 EX2_CONTEXT_FOR_DASHBOARD_SESSION.md
+
+# AI usage notes are kept locally; the AI prompts are documented in the submission PDF.
+pcap-dashboard/docs/
