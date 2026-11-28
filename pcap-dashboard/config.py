@@ -64,6 +64,11 @@ SYSTEM_PORTS: frozenset[int] = frozenset({5554, 5555})
 DIRECTION_CLIENT_TO_SERVER = 1
 DIRECTION_SERVER_TO_CLIENT = -1
 
+# Section 12: features look at the first N packets of a flow. Shorter flows are padded
+# with PADDING_VALUE so every flow gives vectors of the same length.
+FEATURE_WINDOW_PACKETS = 30
+PADDING_VALUE = 0
+
 HTTP_FIELDS: list[str] = [
     "frame.number", "frame.time_epoch", "frame.time_relative",
     "ip.src", "ip.dst", "ipv6.src", "ipv6.dst",
