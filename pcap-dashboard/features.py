@@ -59,6 +59,41 @@ END_CLOSED = "closed (FIN)"
 END_OPEN = "open (no FIN/RST in capture)"
 END_NOT_TCP = "not TCP"
 
+# Short "what it describes / why it helps classification" text for each Section 13
+# feature, shown in the Flows tab and given to the AI assistant.
+EXTRA_FEATURE_DESCRIPTIONS: dict[str, tuple[str, str]] = {
+    "message_counts": (
+        "Application messages",
+        "JSON requests and responses each side sent (data-less packets are not counted). "
+        "Separates one-shot connections from long interactive sessions.",
+    ),
+    "repeated_requests": (
+        "Repeated requests",
+        "Requests identical to an earlier one (same mode and expression/prompt). "
+        "Repetitive traffic is typical of automated clients and benefits from caching.",
+    ),
+    "cache_hits": (
+        "Cache hits",
+        "Responses answered from the proxy's or the server's cache. "
+        "Shows whether a proxy saved a trip to the server.",
+    ),
+    "error_responses": (
+        "Error responses",
+        "Responses with \"ok\": false and their error codes. "
+        "Separates healthy flows from failing ones and shows the cause.",
+    ),
+    "direction_changes": (
+        "Direction changes",
+        "How often the sender switches between client and server. "
+        "Request/response traffic switches often; downloads and streaming rarely. Works on encrypted traffic too.",
+    ),
+    "connection_end": (
+        "Connection end",
+        "How the connection ended: normal close (FIN), reset (RST), refused, or still open. "
+        "Refused connections reveal a server that is down.",
+    ),
+}
+
 
 # =========================================================================================
 # Section 12: basic features
