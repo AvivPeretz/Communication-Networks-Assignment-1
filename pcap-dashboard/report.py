@@ -119,7 +119,11 @@ HIDDEN_ITEMS = ["HTTP method, URI, headers", "Form parameters and body"]
 
 
 def protocol_family(protocol: str) -> str:
-    """Map Wireshark's Protocol column value to its family ("TLSv1.3" -> "TLS", "HTTP/JSON" -> "HTTP")."""
+    """Map Wireshark's Protocol column value to its family ("TLSv1.3" -> "TLS", "HTTP/JSON" -> "HTTP").
+
+    How it works: cut the name at "/", then group the versions together: anything starting
+    with TLS (or SSL) -> "TLS", any IGMP version -> "IGMP".
+    """
     base = str(protocol).split("/", 1)[0]
     upper = base.upper()
     if upper.startswith("TLS") or upper == "SSL":
@@ -134,12 +138,19 @@ _GLOSSARY_BY_UPPER_NAME: dict[str, str] = {name.upper(): text for name, text in 
 
 
 def describe_protocol(protocol: str) -> str:
-    """The glossary explanation for a protocol, or NO_DESCRIPTION if it is not in the glossary."""
+    """The glossary explanation for a protocol, or NO_DESCRIPTION if it is not in the glossary.
+
+    Quiz tip: a protocol we have no text for gets "No description available"; the report
+    never invents an explanation.
+    """
     return _GLOSSARY_BY_UPPER_NAME.get(protocol_family(protocol).upper(), NO_DESCRIPTION)
 
 
 def phase_for_protocol(protocol: str) -> str:
-    """The timeline phase a packet belongs to, based on its protocol."""
+    """The timeline phase a packet belongs to, based on its protocol.
+
+    Example: DNS and MDNS -> "Name lookups"; an unknown family X -> "X traffic".
+    """
     family = protocol_family(protocol)
     return PHASE_BY_PROTOCOL_FAMILY.get(family, f"{family} traffic")
 
@@ -148,6 +159,9 @@ def escape_markdown(text: object) -> str:
     """Escape characters that Markdown would interpret, so values appear exactly as captured.
 
     File names such as "Assignment_1_PartB" would otherwise turn into italics.
+
+    How it works: puts a backslash in front of every character Markdown treats as formatting
+    (such as _ and *), so the text is shown exactly as captured.
     """
     escaped = str(text)
     for character in "\\`*_{}[]<>#|$~":
@@ -156,25 +170,40 @@ def escape_markdown(text: object) -> str:
 
 
 def format_count(number: int | float) -> str:
-    """Format an integer with thousands separators: 1397 -> "1,397"."""
+    """Format an integer with thousands separators: 1397 -> "1,397".
+
+    In plain English: the "," in f"{n:,}" adds the thousands separators.
+    """
     return f"{int(number):,}"
 
 
 def plural(count: int, singular: str, plural_form: str | None = None) -> str:
-    """Count and noun with the right number: "1 packet", "3 packets"."""
+    """Count and noun with the right number: "1 packet", "3 packets".
+
+    Example: plural(3, "packet") -> "3 packets"; plural(2, "address", "addresses") -> "2
+    addresses".
+    """
     word = singular if count == 1 else (plural_form or singular + "s")
     return f"{format_count(count)} {word}"
 
 
 def join_words(words: list[str]) -> str:
-    """Join a list in plain English: ["a", "b", "c"] -> "a, b and c"."""
+    """Join a list in plain English: ["a", "b", "c"] -> "a, b and c".
+
+    How it works: all words except the last are joined with ", ", then " and " + the last
+    word.
+    """
     if len(words) <= 1:
         return "".join(words)
     return ", ".join(words[:-1]) + " and " + words[-1]
 
 
 def cite(frames: list[int]) -> str:
-    """Format frame numbers as a citation the citation check understands: "(frames 1, 3)"."""
+    """Format frame numbers as a citation the citation check understands: "(frames 1, 3)".
+
+    How it works: remove repeated frames (dict.fromkeys), sort them, and use "frame" for one
+    or "frames" for several. This matches what the citation check looks for.
+    """
     unique = sorted(dict.fromkeys(int(frame) for frame in frames))
     if not unique:
         return ""
@@ -183,12 +212,19 @@ def cite(frames: list[int]) -> str:
 
 
 def _evidence_frames(evidence: list[dict[str, Any]]) -> list[int]:
-    """The frame numbers in a list of evidence items."""
+    """The frame numbers in a list of evidence items.
+
+    In plain English: picks the frame number out of every evidence item.
+    """
     return [item["frame"] for item in evidence]
 
 
 def _range_evidence(packets: pd.DataFrame, frames: pd.Series, what: str) -> list[dict[str, Any]]:
-    """Evidence for a group of packets: its first and its last frame."""
+    """Evidence for a group of packets: its first and its last frame.
+
+    How it works: .iloc[0] and .iloc[-1] are the first and last frame of the group. A group
+    of one packet gets one item.
+    """
     first, last = int(frames.iloc[0]), int(frames.iloc[-1])
     evidence = [analysis.packet_evidence(packets, first, f"First packet of {what}")]
     if last != first:
@@ -197,11 +233,19 @@ def _range_evidence(packets: pd.DataFrame, frames: pd.Series, what: str) -> list
 
 
 def collect_evidence(node: Any) -> list[dict[str, Any]]:
-    """Every evidence item found anywhere inside a facts section, de-duplicated and sorted by frame."""
+    """Every evidence item found anywhere inside a facts section, de-duplicated and sorted by frame.
+
+    How it works: the inner walk() function visits every dict and list inside the facts, at
+    any depth, and collects every "evidence" list it finds. Repeats are removed, and the
+    result is sorted by frame.
+    """
     unique: dict[tuple[int, str], dict[str, Any]] = {}
 
     def walk(value: Any) -> None:
-        """Visit nested dicts and lists, collecting the contents of "evidence" keys."""
+        """Visit nested dicts and lists, collecting the contents of "evidence" keys.
+
+        It is recursive: it calls itself on every child value.
+        """
         if isinstance(value, dict):
             for item in value.get("evidence", []):
                 unique.setdefault((item["frame"], item["detail"]), item)
@@ -216,7 +260,11 @@ def collect_evidence(node: Any) -> list[dict[str, Any]]:
 
 
 def section_evidence(facts: dict[str, Any], section_id: str) -> list[dict[str, Any]]:
-    """The evidence behind one report section, for its "Evidence" expander."""
+    """The evidence behind one report section, for its "Evidence" expander.
+
+    In plain English: the evidence of one report section, shown in that section's Evidence
+    expander.
+    """
     return collect_evidence(facts.get(section_id, {}))
 
 
@@ -226,7 +274,12 @@ def section_evidence(facts: dict[str, Any], section_id: str) -> list[dict[str, A
 def _at_a_glance_facts(
     capture: ParsedCapture, protocols: pd.DataFrame, transactions: pd.DataFrame, has_https: bool,
 ) -> dict[str, Any]:
-    """Section 1: the headline numbers, the same values as the Overview tab."""
+    """Section 1: the headline numbers, the same values as the Overview tab.
+
+    How it works: reuse compute_capture_summary() (the same numbers as the Overview tab).
+    pd.concat joins the source and destination columns into one, and .unique() leaves each
+    address once, which counts the endpoints. The top 3 protocols are the dominant ones.
+    """
     summary = analysis.compute_capture_summary(capture)
     if summary.packet_count == 0:
         return {"file_name": capture.file_name, "packet_count": 0}
@@ -255,7 +308,12 @@ def _at_a_glance_facts(
 
 
 def _is_unicast_ip(address: str) -> bool:
-    """True for a single device's IP address (not a MAC, multicast or broadcast address)."""
+    """True for a single device's IP address (not a MAC, multicast or broadcast address).
+
+    How it works: ipaddress.ip_address() reads the text as an IP address; a MAC address
+    fails, so False. Multicast, "unspecified" (0.0.0.0) and broadcast (255.255.255.255)
+    addresses are not one device, so they are False too.
+    """
     try:
         parsed = ipaddress.ip_address(address)
     except ValueError:
@@ -264,7 +322,10 @@ def _is_unicast_ip(address: str) -> bool:
 
 
 def _is_private_ip(address: str) -> bool:
-    """True for addresses used inside home and office networks (e.g. 10.x, 192.168.x)."""
+    """True for addresses used inside home and office networks (e.g. 10.x, 192.168.x).
+
+    Example: 192.168.1.5 and 10.0.0.2 are private (home/office networks); 8.8.8.8 is not.
+    """
     try:
         return ipaddress.ip_address(address).is_private
     except ValueError:
@@ -272,13 +333,24 @@ def _is_private_ip(address: str) -> bool:
 
 
 def _frames_involving(packets: pd.DataFrame, address: str) -> pd.Series:
-    """Frame numbers of every packet sent or received by an address, in capture order."""
+    """Frame numbers of every packet sent or received by an address, in capture order.
+
+    How it works: mask is True for packets where the address is the source OR the
+    destination; .loc[mask, "frame_number"] takes those packets' frame numbers.
+    """
     mask = (packets["src_addr"] == address) | (packets["dst_addr"] == address)
     return packets.loc[mask, "frame_number"]
 
 
 def _conversation_details(packets: pd.DataFrame, address_a: str, address_b: str) -> dict[str, Any]:
-    """Most common protocol and port of one conversation, with its first and last frame."""
+    """Most common protocol and port of one conversation, with its first and last frame.
+
+    How it works:
+    1. Keep the packets between the two addresses, in both directions.
+    2. value_counts() finds the most common protocol.
+    3. For each packet take the lower of its two ports (min(axis=1) works row by row); the
+       most common one is usually the service port (80, 443, 53, ...).
+    """
     mask = ((packets["src_addr"] == address_a) & (packets["dst_addr"] == address_b)) | (
         (packets["src_addr"] == address_b) & (packets["dst_addr"] == address_a)
     )
@@ -295,7 +367,17 @@ def _conversation_details(packets: pd.DataFrame, address_a: str, address_b: str)
 
 
 def _communication_facts(capture: ParsedCapture) -> dict[str, Any]:
-    """Section 3: the likely local device, top endpoints and top conversations."""
+    """Section 3: the likely local device, top endpoints and top conversations.
+
+    How it works:
+    1. List all conversations, and count in how many each address takes part.
+    2. Candidates for "your device" are single-device IP addresses.
+    3. The winner has the most conversations; on a tie a private address wins, then more
+       packets, then alphabetical order. min(..., key=...) with negative numbers makes the
+       biggest win.
+    4. Store WHY a tie was decided, so the text never claims more than the data shows.
+    5. Add the top 5 endpoints and the top 5 conversations, each with evidence.
+    """
     packets = capture.packets
     if packets.empty:
         return {"local_host": None, "endpoints": [], "conversations": []}
@@ -356,7 +438,11 @@ def _communication_facts(capture: ParsedCapture) -> dict[str, Any]:
 
 
 def _protocol_facts(capture: ParsedCapture, protocols: pd.DataFrame) -> dict[str, Any]:
-    """Section 4: every protocol with its count, share and glossary explanation."""
+    """Section 4: every protocol with its count, share and glossary explanation.
+
+    In plain English: one item per protocol, with its packets, bytes, share, glossary text,
+    and its first and last frame as evidence.
+    """
     packets = capture.packets
     items = []
     for _, row in protocols.iterrows():
@@ -378,6 +464,15 @@ def _timeline_facts(capture: ParsedCapture) -> dict[str, Any]:
     Packets are grouped by phase (name lookups, TCP, TLS, ...). Within a phase, a burst
     continues while its packets are at most BURST_GAP_S apart, even if other kinds of
     traffic are interleaved, so overlapping activities each appear as one phase.
+
+    How it works:
+    1. Label every packet with its phase (name lookups, TCP, TLS, ...).
+    2. Within one phase, .diff() gives the gap to the previous packet of that phase. A gap
+       of more than 1 s starts a new burst. .cumsum() (running total) turns the True/False
+       list into burst numbers: F,F,T,F,T -> 0,0,1,1,2.
+    3. groupby(burst number) gives each burst's times, packets, bytes and frames.
+    4. Keep the 15 biggest bursts, shown in time order; the rest are summed up as "other
+       activity".
     """
     packets = capture.packets
     if packets.empty:
@@ -425,14 +520,22 @@ def _timeline_facts(capture: ParsedCapture) -> dict[str, Any]:
 
 
 def _segment_frames(capture: ParsedCapture, transaction: pd.Series) -> list[int]:
-    """Frames of the TCP segments a response was reassembled from ([] for one segment)."""
+    """Frames of the TCP segments a response was reassembled from ([] for one segment).
+
+    In plain English: looks up the response row in http_packets and returns the frames it
+    was reassembled from.
+    """
     if pd.isna(transaction["response_index"]):
         return []
     return [int(frame) for frame in capture.http_packets.loc[int(transaction["response_index"]), "tcp_segments"]]
 
 
 def _http_facts(capture: ParsedCapture, transactions: pd.DataFrame) -> dict[str, Any]:
-    """Section 6: one fact item per HTTP transaction, from the same details as the HTTP tab."""
+    """Section 6: one fact item per HTTP transaction, from the same details as the HTTP tab.
+
+    How it works: for each transaction (at most 100), reuse build_transaction_details() (the
+    same data as the HTTP tab) and copy the fields the report needs into one fact item.
+    """
     items = []
     for _, transaction in transactions.head(MAX_TRANSACTIONS_IN_REPORT).iterrows():
         details = analysis.build_transaction_details(capture, transaction)
@@ -465,7 +568,12 @@ def _http_facts(capture: ParsedCapture, transactions: pd.DataFrame) -> dict[str,
 
 
 def _encrypted_facts(capture: ParsedCapture) -> dict[str, Any]:
-    """Section 7: what stays visible and what is hidden in HTTPS, using the HTTP vs HTTPS logic."""
+    """Section 7: what stays visible and what is hidden in HTTPS, using the HTTP vs HTTPS logic.
+
+    How it works: reuse the HTTPS part of the visibility report. Each item gets evidence:
+    the frames that show it, or, for something NOT observed, the first and last frame of the
+    capture, showing that the whole capture was searched.
+    """
     cells = analysis.build_https_visibility(capture)
     if cells is None:
         return {"has_https": False, "visible": [], "hidden": [], "explanation": analysis.ENCRYPTION_EXPLANATION}
@@ -474,7 +582,11 @@ def _encrypted_facts(capture: ParsedCapture) -> dict[str, Any]:
     summary = analysis.compute_capture_summary(capture)
 
     def item_with_evidence(item: str) -> dict[str, Any]:
-        """One visibility item; an item that was not observed cites the whole capture as searched."""
+        """One visibility item; an item that was not observed cites the whole capture as searched.
+
+        It is an inner function because it uses `cells`, `packets` and `summary` from the
+        outer function.
+        """
         cell = cells[item]
         observed = bool(cell.frames)
         if observed:
@@ -495,18 +607,35 @@ def _encrypted_facts(capture: ParsedCapture) -> dict[str, Any]:
 
 
 def _describe_transaction_short(item: dict[str, Any]) -> str:
-    """A short label such as "#2 POST httpbin.org/post", used inside findings."""
+    """A short label such as "#2 POST httpbin.org/post", used inside findings.
+
+    Example: "#2 POST httpbin.org/post", or "#5 (response only)" for an orphan response.
+    """
     if item["label"] == analysis.ORPHAN_RESPONSE_LABEL:
         return f"#{item['transaction_id']} (response only)"
     return f"#{item['transaction_id']} {item['method']} {item['host']}{item['uri']}"
 
 
 def _findings_facts(http_items: list[dict[str, Any]]) -> dict[str, Any]:
-    """Section 8: fixed rules over the transactions; each finding cites its transactions."""
+    """Section 8: fixed rules over the transactions; each finding cites its transactions.
+
+    How it works: fixed rules, each checked over all transactions:
+    - the slowest transaction;
+    - error responses (status 400 or higher);
+    - requests without a response, and responses without a request;
+    - pairings that differ from Wireshark;
+    - responses split over several TCP segments;
+    - form data sent in plain text (privacy).
+    Each finding carries the evidence of the transactions it mentions.
+    """
     findings: list[dict[str, Any]] = []
 
     def add(rule: str, text: str, involved: list[dict[str, Any]]) -> None:
-        """Record one finding with the evidence of every transaction involved."""
+        """Record one finding with the evidence of every transaction involved.
+
+        It saves one finding together with the evidence collected from the transactions
+        involved.
+        """
         findings.append({"rule": rule, "text": text, "evidence": collect_evidence(involved)})
 
     timed = [item for item in http_items if item["response_time_ms"] is not None]
@@ -564,6 +693,11 @@ def build_report_facts(parsed: ParsedCapture) -> dict[str, Any]:
 
     The result is JSON-serializable. It is the only input to both the report text and
     the optional AI summary. Uses only data the dashboard already extracted.
+
+    How it works: compute the protocol counts and the matched transactions once, then build
+    each section's facts.
+    Quiz tip: these facts are the ONLY input to both the report text and the AI summary, so
+    the AI cannot see anything the report does not contain.
     """
     protocols = analysis.compute_protocol_counts(parsed.packets)
     transactions = analysis.match_transactions(parsed.http_packets)
@@ -585,7 +719,11 @@ def build_report_facts(parsed: ParsedCapture) -> dict[str, Any]:
 
 
 def _render_at_a_glance(facts: dict[str, Any]) -> str:
-    """3-5 sentences with the capture's headline numbers."""
+    """3-5 sentences with the capture's headline numbers.
+
+    In plain English: fills fixed sentence templates with the headline numbers, and cites
+    the first and last frame.
+    """
     glance = facts["at_a_glance"]
     if glance["packet_count"] == 0:
         return f"The capture {escape_markdown(glance['file_name'])} contains no packets."
@@ -606,7 +744,12 @@ def _render_at_a_glance(facts: dict[str, Any]) -> str:
 
 
 def _render_communication(facts: dict[str, Any]) -> str:
-    """Endpoints and conversations explained in sentences."""
+    """Endpoints and conversations explained in sentences.
+
+    How it works: one paragraph about the likely local device (with the reason it was
+    chosen), one bullet per busy conversation (the local device is named first), and one
+    sentence listing the busiest addresses.
+    """
     communication = facts["communication"]
     if not communication["endpoints"]:
         return "No communication was captured."
@@ -654,7 +797,10 @@ def _render_communication(facts: dict[str, Any]) -> str:
 
 
 def _render_protocols(facts: dict[str, Any]) -> str:
-    """Each protocol with its share and what it does."""
+    """Each protocol with its share and what it does.
+
+    In plain English: one bullet per protocol: name, packets, share and what it does.
+    """
     items = facts["protocols"]["items"]
     if not items:
         return "No protocols were found, because the capture contains no packets."
@@ -667,7 +813,11 @@ def _render_protocols(facts: dict[str, Any]) -> str:
 
 
 def _render_timeline(facts: dict[str, Any]) -> str:
-    """The main phases in time order, with relative times and first and last frames."""
+    """The main phases in time order, with relative times and first and last frames.
+
+    In plain English: one bullet per burst, "From X s to Y s: phase, N packets (frames A to
+    B)", plus a line for the smaller bursts.
+    """
     timeline = facts["timeline"]
     if not timeline["phases"]:
         return "There is no activity to show, because the capture contains no packets."
@@ -689,7 +839,11 @@ def _render_timeline(facts: dict[str, Any]) -> str:
 
 
 def _render_parameters(parameters: list[dict[str, str]]) -> str:
-    """Parameters grouped by where they appeared in the request."""
+    """Parameters grouped by where they appeared in the request.
+
+    In plain English: lists the parameters sent in the URI, then those sent in the form
+    body, as "name = value".
+    """
     sentences = []
     for location, label in ((analysis.QUERY_STRING_LOCATION, "in the query string of the URI"),
                             (analysis.FORM_BODY_LOCATION, "in the request body (form data)")):
@@ -701,7 +855,12 @@ def _render_parameters(parameters: list[dict[str, str]]) -> str:
 
 
 def _render_transaction(item: dict[str, Any]) -> str:
-    """One short paragraph telling the story of one request and its response."""
+    """One short paragraph telling the story of one request and its response.
+
+    How it works: tells one transaction as a short story: who sent which request to which
+    host (and which parameters), then the status and response time, the content type and
+    length, and whether the response was reassembled. Missing sides get their own sentence.
+    """
     if item["label"] == analysis.ORPHAN_RESPONSE_LABEL:
         return (f"**Transaction {item['transaction_id']}.** At {item['response_time_s']:.3f} s the server "
                 f"{escape_markdown(item['server'])} sent a {item['status_code']} "
@@ -736,7 +895,10 @@ def _render_transaction(item: dict[str, Any]) -> str:
 
 
 def _render_http(facts: dict[str, Any]) -> str:
-    """A paragraph for every transaction, or the no-HTTP sentence."""
+    """A paragraph for every transaction, or the no-HTTP sentence.
+
+    In plain English: one paragraph per transaction, plus a note when the list was capped.
+    """
     http = facts["http"]
     if not http["transactions"]:
         return "No HTTP activity was found."
@@ -748,13 +910,21 @@ def _render_http(facts: dict[str, Any]) -> str:
 
 
 def _render_encrypted(facts: dict[str, Any]) -> str:
-    """What an observer can and cannot see in the encrypted traffic."""
+    """What an observer can and cannot see in the encrypted traffic.
+
+    In plain English: two bullet lists, what an observer can still see and what encryption
+    hides, then the explanation sentence.
+    """
     encrypted = facts["encrypted"]
     if not encrypted["has_https"]:
         return "No encrypted (HTTPS/TLS) traffic was found in this capture."
 
     def bullet(item: dict[str, Any]) -> str:
-        """One visibility item as a bullet; an item that was not observed names the range searched."""
+        """One visibility item as a bullet; an item that was not observed names the range searched.
+
+        An item that was observed cites its frames; an item that was not observed names the
+        frame range that was searched.
+        """
         frames = _evidence_frames(item["evidence"])
         if item["observed"]:
             source = cite(frames)
@@ -768,7 +938,11 @@ def _render_encrypted(facts: dict[str, Any]) -> str:
 
 
 def _render_findings(facts: dict[str, Any]) -> str:
-    """Each notable finding with its citation, or the all-clear sentence."""
+    """Each notable finding with its citation, or the all-clear sentence.
+
+    In plain English: one bullet per finding, with its citation placed before the final full
+    stop.
+    """
     items = facts["findings"]["items"]
     if not items:
         return "No notable issues were detected."
@@ -780,7 +954,10 @@ def _render_findings(facts: dict[str, Any]) -> str:
 
 
 def _render_glossary(facts: dict[str, Any]) -> str:
-    """Definitions of the technical terms used in the report."""
+    """Definitions of the technical terms used in the report.
+
+    In plain English: one bullet per term: "**Term**: definition".
+    """
     return "\n".join(f"- **{entry['term']}**: {entry['definition']}" for entry in facts["glossary"]["terms"])
 
 
@@ -797,14 +974,22 @@ SECTION_RENDERERS = {
 
 
 def render_section_markdown(facts: dict[str, Any], section_id: str, narrative: str | None = None) -> str:
-    """The plain-language text of one section (without its heading)."""
+    """The plain-language text of one section (without its heading).
+
+    How it works: the "summary" section shows the AI text (if generated). Every other
+    section looks up its render function in the SECTION_RENDERERS dict and calls it.
+    """
     if section_id == "summary":
         return escape_markdown(narrative) if narrative else "The AI summary has not been generated."
     return SECTION_RENDERERS[section_id](facts)
 
 
 def render_report_markdown(facts: dict[str, Any], narrative: str | None = None) -> str:
-    """The complete report as Markdown, one heading per section, in the fixed order."""
+    """The complete report as Markdown, one heading per section, in the fixed order.
+
+    In plain English: every section, each with a "## Title" heading, in the fixed order of
+    SECTION_TITLES.
+    """
     return "\n\n".join(
         f"## {title}\n\n{render_section_markdown(facts, section_id, narrative)}"
         for section_id, title in SECTION_TITLES

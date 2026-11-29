@@ -47,7 +47,13 @@ FLOW_DEFINITIONS: dict[str, str] = {
 
 
 def normalize_flow_id(raw_flow_id: Any) -> str:
-    """Accept "TCP-6", "tcp-6", "tcp 6" or just 6 (assumed TCP) and return "TCP-6"."""
+    """Accept "TCP-6", "tcp-6", "tcp 6" or just 6 (assumed TCP) and return "TCP-6".
+
+    How it works: turn the value into text, remove spaces at the ends, make it upper case
+    and replace inner spaces with "-". If only digits are left, assume TCP.
+    Why: the AI model may write the ID in different ways ("tcp 6", 6, "TCP-6"); all of them
+    must find the same flow.
+    """
     text = str(raw_flow_id).strip().upper().replace(" ", "-")
     if text.isdigit():
         return f"TCP-{text}"
@@ -55,7 +61,12 @@ def normalize_flow_id(raw_flow_id: Any) -> str:
 
 
 def _flow_row_summary(flow: pd.Series) -> dict[str, Any]:
-    """The Section 11 facts of one flow as JSON-safe values."""
+    """The Section 11 facts of one flow as JSON-safe values.
+
+    In plain English: copies one row of the flow table into a dict of plain Python values
+    (str, int, float, bool). The AI receives JSON, and pandas/numpy numbers and timestamps
+    cannot be written as JSON directly.
+    """
     return {
         "flow_id": flow["flow_id"],
         "client": f"{flow['client_addr']}:{int(flow['client_port'])}",
@@ -82,6 +93,15 @@ def system_role(flow: pd.Series, capture_has_proxy: bool) -> str | None:
     With a proxy in the capture, connections to the server port are opened by the
     proxy (one per cache miss); without one, the client talks to the server directly.
     Returns None for flows that are not part of the system.
+
+    How it works:
+    1. Server port 5554: the client talks to the proxy.
+    2. Server port 5555: if the capture also has a proxy flow, this connection was opened by
+       the proxy (one per cache miss); otherwise the client talks to the server directly
+       (scenario 1).
+    3. Any other port: not part of our system, so None.
+    Why it exists: in a live test the AI called the proxy -> server connections "client ->
+    server", because nothing told it who port 65121 was.
     """
     if flow["server_port"] == PROXY_PORT:
         return "client <-> proxy"
@@ -93,14 +113,31 @@ def system_role(flow: pd.Series, capture_has_proxy: bool) -> str | None:
 
 
 def _evidence_for_frame(flow_packets: pd.DataFrame, position: int, detail: str) -> dict[str, Any]:
-    """Evidence item for the packet at `position` in the flow."""
+    """Evidence item for the packet at `position` in the flow.
+
+    In plain English: takes the packet at a given position in the flow (.iloc[position]) and
+    builds one standard evidence item (frame, time, relative time, description) with
+    analysis.make_evidence().
+    """
     packet = flow_packets.iloc[position]
     return analysis.make_evidence(packet["frame_number"], packet["timestamp"], packet["time_relative"], detail)
 
 
 def _flow_evidence(flow_packets: pd.DataFrame, flow_id: str) -> list[dict[str, Any]]:
     """Frames that prove the flow's features: first/last packet, handshake and teardown
-    flags, and every packet carrying an application message."""
+    flags, and every packet carrying an application message.
+
+    How it works:
+    1. Add the first packet of the flow.
+    2. Go over every packet and add it if it is a SYN (connection opened), an RST, a FIN, or
+       carries data. A data packet gets a preview of its JSON text, cut to 200 characters.
+       Plain ACKs are skipped.
+    3. Add the last packet.
+    4. setdefault() keeps only one item per frame (the first description wins). Then sort by
+       frame and keep at most 20.
+    Quiz tip: these are the frames that PROVE the features. The citation check compares
+    every frame number the AI writes against this list.
+    """
     direction_names = {config.DIRECTION_CLIENT_TO_SERVER: "client -> server", config.DIRECTION_SERVER_TO_CLIENT: "server -> client"}
     flags = flow_packets["tcp_flags"].fillna(0).astype(int)
     items: list[dict[str, Any]] = [_evidence_for_frame(flow_packets, 0, f"First packet of flow {flow_id}")]
@@ -145,6 +182,18 @@ def query_list_flows(
             has such flows, otherwise False.
         transport: "TCP" or "UDP" to keep only that transport.
         port: keep only flows where the client or server uses this port.
+
+    How it works:
+    1. Build the flow table.
+    2. capture_has_proxy is True when any flow has server port 5554.
+    3. only_system=None means "automatic": show only system flows if the capture has any.
+    4. Apply the transport and port filters. table[condition] keeps the matching rows; |
+       means OR.
+    5. For at most 20 flows, compute the extra features, the summary and the system role.
+       Two fields are dropped to keep the answer small.
+    6. The evidence is the first frame of each listed flow.
+    It returns {"result", "evidence"}, the same contract as the V1 tools. The 20-flow cap
+    keeps the request within Groq's size limits.
     """
     table = flows.build_flow_table(capture.packets)
     total_flows = len(table)
@@ -194,7 +243,17 @@ def query_list_flows(
 
 
 def query_flow_features(capture: ParsedCapture, flow_id: Any) -> dict[str, Any]:
-    """Summary (Section 11), basic features (Section 12) and extra features (Section 13) of one flow."""
+    """Summary (Section 11), basic features (Section 12) and extra features (Section 13) of one flow.
+
+    How it works:
+    1. Normalize the ID and look it up in the flow table.
+    2. Unknown ID: return a note instead of raising an error, so the AI can recover by
+       calling list_flows.
+    3. Otherwise get the flow's packets and return its summary and system role (Section 11),
+       basic features (Section 12), extra features with their descriptions (Section 13), and
+       the definitions.
+    4. The evidence comes from _flow_evidence().
+    """
     normalized_id = normalize_flow_id(flow_id)
     table = flows.build_flow_table(capture.packets)
     matching = table[table["flow_id"] == normalized_id]

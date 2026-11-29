@@ -43,7 +43,12 @@ FLOW_TABLE_COLUMNS: list[str] = [
 
 @dataclass(frozen=True)
 class Endpoint:
-    """One side of a flow: an address and a port."""
+    """One side of a flow: an address and a port.
+
+    In plain English: a tiny record with two fields, like ("127.0.0.1", 5554).
+    @dataclass writes the __init__ for us. frozen=True means it cannot be changed after it
+    is made, and two Endpoints with the same address and port compare as equal with ==.
+    """
 
     addr: str
     port: int
@@ -51,7 +56,11 @@ class Endpoint:
 
 @dataclass(frozen=True)
 class ClientServer:
-    """The result of client detection for one flow."""
+    """The result of client detection for one flow.
+
+    In plain English: the answer of detect_client(): who is the client, who is the server,
+    and which of the three rules decided it (shown as "Client decided by" in the Flows tab).
+    """
 
     client: Endpoint
     server: Endpoint
@@ -65,6 +74,17 @@ def assign_flow_ids(packets: pd.DataFrame) -> pd.Series:
     """Return the flow ID of every packet ("TCP-8", "UDP-3"), or <NA> if it has none.
 
     Packets without a TCP or UDP stream (for example ARP) do not belong to any flow.
+
+    How it works:
+    1. For every packet, build "TCP-" + its tcp.stream number. A packet with no TCP stream
+       gets <NA> (pandas' "missing" value). astype("string") turns the numbers into text so
+       they can be joined to "TCP-".
+    2. Do the same with "UDP-" and the udp.stream number.
+    3. tcp_ids.fillna(udp_ids): wherever the TCP ID is missing, use the UDP ID instead. A
+       packet with neither (ARP, for example) stays <NA>.
+    Quiz tip: we use Wireshark's stream number, not a plain 5-tuple, because a connection
+    that closes and reopens with the same ports gets a NEW stream number (scenario 3: five
+    refused attempts from port 49688 are five flows).
     """
     tcp_ids = "TCP-" + packets["tcp_stream"].astype("string")
     udp_ids = "UDP-" + packets["udp_stream"].astype("string")
@@ -76,12 +96,20 @@ def assign_flow_ids(packets: pd.DataFrame) -> pd.Series:
 
 
 def _source_endpoint(packet: pd.Series) -> Endpoint:
-    """The endpoint that sent this packet."""
+    """The endpoint that sent this packet.
+
+    In plain English: `packet` is ONE row of the packets table (a pandas Series). We read
+    its src_addr and src_port cells and wrap them in an Endpoint.
+    """
     return Endpoint(str(packet["src_addr"]), int(packet["src_port"]))
 
 
 def _destination_endpoint(packet: pd.Series) -> Endpoint:
-    """The endpoint this packet was sent to."""
+    """The endpoint this packet was sent to.
+
+    In plain English: the same as _source_endpoint, but with the dst_addr and dst_port
+    cells.
+    """
     return Endpoint(str(packet["dst_addr"]), int(packet["dst_port"]))
 
 
@@ -90,6 +118,23 @@ def detect_client(flow_packets: pd.DataFrame) -> ClientServer:
 
     Args:
         flow_packets: the packets of ONE flow, sorted by frame number.
+
+    How it works:
+    1. Read the TCP flags of every packet. fillna(0) treats UDP packets (no flags) as "no
+       flags set".
+    2. (flags & SYN) != 0 tests the SYN bit of each packet (a bitwise AND). A packet with
+       SYN but without ACK is the very first packet of the TCP handshake, and only the
+       client sends it.
+    3. Rule 1: if such a packet exists, its sender is the client and its receiver is the
+       server. flow_packets[is_syn_only] keeps only those rows, and .iloc[0] takes the first
+       one.
+    4. Rule 2: no handshake in the capture. Look at the first packet: the side with the
+       higher port is the client, because servers listen on fixed low ports.
+    5. Rule 3: both ports are equal (e.g. 5353 <-> 5353), so the sender of the first packet
+       is the client.
+    Quiz tip: why not simply "whoever sent the first packet"? The recording can start in the
+    middle of a connection, so the first packet we see might be the server's reply. The SYN
+    is proof of who opened the connection.
     """
     # Rule 1: the TCP handshake. Only the client sends SYN without ACK.
     flags = flow_packets["tcp_flags"].fillna(0).astype(int)
@@ -117,6 +162,15 @@ def add_direction(flow_packets: pd.DataFrame, client: Endpoint) -> pd.DataFrame:
 
     A packet is client -> server (+1) when its source is the client endpoint;
     every other packet of the flow is server -> client (-1).
+
+    How it works:
+    1. sent_by_client is a True/False column: True when the packet's source address AND
+       source port equal the client's. The & combines two conditions row by row.
+    2. .copy() makes a new table, so the caller's table is not changed.
+    3. .map({True: 1, False: -1}) replaces every True with +1 and every False with -1,
+       giving the new `direction` column.
+    Quiz tip: we compare the port too, not only the address, because in our loopback
+    captures the client, proxy and server all have the same address, 127.0.0.1.
     """
     sent_by_client = (flow_packets["src_addr"] == client.addr) & (flow_packets["src_port"] == client.port)
     with_direction = flow_packets.copy()
@@ -131,7 +185,18 @@ def add_direction(flow_packets: pd.DataFrame, client: Endpoint) -> pd.DataFrame:
 
 
 def _flow_row(flow_id: str, flow_packets: pd.DataFrame) -> dict[str, object]:
-    """Summarise one flow as one row of the flow table."""
+    """Summarise one flow as one row of the flow table.
+
+    How it works:
+    1. detect_client() finds the client and the server of this flow.
+    2. "TCP-8".partition("-") splits the ID into ("TCP", "-", "8").
+    3. protocols: the distinct Wireshark protocol names in the flow (dropna removes missing
+       ones, unique removes repeats), sorted and joined with commas.
+    4. Start and end time are the timestamps of the first and last packet (.iloc[0] and
+       .iloc[-1] mean "first row" and "last row"). Duration is last time minus first time.
+       packet_count is the number of rows. total_bytes is the sum of the frame lengths.
+    5. is_system_flow is True when either side uses port 5554 (proxy) or 5555 (server).
+    """
     roles = detect_client(flow_packets)
     transport, _, stream_id = flow_id.partition("-")
     # Protocol names Wireshark gave the packets, e.g. "TCP" or "TCP, HTTP".
@@ -161,6 +226,17 @@ def build_flow_table(packets: pd.DataFrame) -> pd.DataFrame:
 
     The start/end time, duration, packet count and byte total cover the WHOLE flow
     (Section 11). The 30-packet features of Section 12 are computed separately.
+
+    How it works:
+    1. Give every packet its flow ID with assign_flow_ids().
+    2. Keep only packets that have an ID (.notna() is True when the value is not missing),
+       and add the ID as a new column with .assign().
+    3. Sort by frame number, so the packets of each flow are in capture order.
+    4. .groupby("flow_id") splits the big table into one small table per flow. _flow_row()
+       turns each small table into one summary row.
+    5. Sort the rows by their first frame, so flows are listed in the order they started.
+       reset_index(drop=True) renumbers the rows 0, 1, 2, ...
+    This is the table shown at the top of the Flows tab (Section 11).
     """
     flow_ids = assign_flow_ids(packets)
     in_a_flow = packets[flow_ids.notna()].assign(flow_id=flow_ids[flow_ids.notna()])
@@ -180,6 +256,15 @@ def get_flow_packets(packets: pd.DataFrame, flow_id: str) -> pd.DataFrame:
 
     Raises:
         KeyError: no packet belongs to `flow_id`.
+
+    How it works:
+    1. packets[assign_flow_ids(packets) == flow_id] keeps only the rows (packets) of this
+       flow. In pandas, table[condition] means "the rows where the condition is True".
+    2. Sort them by frame number. If none are left, the flow ID does not exist, so raise
+       KeyError.
+    3. Find the client with detect_client() and add the +1/-1 `direction` column with
+       add_direction().
+    Both the Flows tab and the AI tools call this before computing any feature.
     """
     flow_packets = packets[assign_flow_ids(packets) == flow_id].sort_values("frame_number")
     if flow_packets.empty:

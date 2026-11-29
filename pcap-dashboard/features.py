@@ -106,6 +106,9 @@ def first_n_packets(flow_packets: pd.DataFrame, n: int = config.FEATURE_WINDOW_P
     """Return the first `n` packets of the flow (all of them if the flow is shorter).
 
     Example: a flow with 19 packets -> 19 rows; a flow with 50 packets -> 30 rows.
+
+    Why: Section 12 says the basic features look only at the first 30 packets. This
+    30-packet slice is called the "window" in the functions below.
     """
     # head(n) returns the first n rows, or every row when there are fewer than n.
     return flow_packets.head(n)
@@ -118,6 +121,14 @@ def pad_to_length(
 
     Longer lists are cut to `length`, so the result always has the same size.
     Example: pad_to_length([56, 44], length=5) -> [56, 44, 0, 0, 0]
+
+    How it works:
+    1. missing = how many values are needed to reach 30 (negative if the list is longer).
+    2. values[:length] keeps at most the first 30 values.
+    3. [pad_value] * missing builds a list of that many zeros, and + glues the two lists
+       together.
+    Quiz tip: we pad with 0 because a real packet can never have size 0 or direction 0 (it
+    is always +1 or -1), so padding is easy to tell apart from real data.
     """
     missing = length - len(values)
     # [0] * 3 == [0, 0, 0]; a negative count gives [], so nothing is added.
@@ -128,6 +139,10 @@ def _split_by_direction(window: pd.DataFrame) -> dict[str, pd.DataFrame]:
     """Return the window's packets split into the two directions.
 
     `window[condition]` keeps only the rows where the condition is True.
+
+    In plain English: returns two smaller tables in a dict: the packets the client sent
+    (direction == +1) and the packets the server sent (direction == -1). The per-direction
+    totals use it.
     """
     return {
         CLIENT_TO_SERVER: window[window["direction"] == config.DIRECTION_CLIENT_TO_SERVER],
@@ -142,6 +157,10 @@ def packet_sizes(window: pd.DataFrame) -> list[int]:
     """Size in bytes of each packet in the window, padded to 30.
 
     Example (scenario 2, client <-> proxy): [56, 56, 44, 91, 44, 140, ...]
+
+    How it works: take the `length` column of the window (the whole frame size, headers
+    included, the same number as Wireshark's "Length" column), turn each value into a plain
+    int, and pad the list to 30.
     """
     # window["length"] is one column; .tolist() turns it into a plain Python list.
     return pad_to_length([int(size) for size in window["length"].tolist()])
@@ -151,6 +170,9 @@ def packet_directions(window: pd.DataFrame) -> list[int]:
     """Direction of each packet in the window (+1 / -1), padded to 30 with 0.
 
     Example (scenario 2, client <-> proxy): [1, -1, 1, 1, -1, -1, ...]
+
+    How it works: take the `direction` column of the window (+1 client -> server, -1 server
+    -> client) as a list of ints and pad it to 30 with 0.
     """
     return pad_to_length([int(direction) for direction in window["direction"].tolist()])
 
@@ -159,6 +181,11 @@ def inter_arrival_times(window: pd.DataFrame) -> list[float]:
     """Seconds between each packet and the previous one (first packet = 0), padded to 30.
 
     Example: times [10.0, 10.5, 12.0] -> [0.0, 0.5, 1.5, 0, 0, ...]
+
+    Each gap is rounded to 6 decimals (microseconds, the precision of the capture clock) and
+    the list is padded to 30.
+    Quiz tip: IAT means inter-arrival time. Small IATs mean a fast machine exchange; long
+    gaps usually mean a human was typing the next request.
     """
     # .diff() subtracts the previous row from each row: [10.0, 10.5, 12.0] -> [NaN, 0.5, 1.5].
     # The first packet has no previous one, so its NaN becomes 0 with .fillna(0).
@@ -173,6 +200,9 @@ def packets_per_direction(window: pd.DataFrame) -> dict[str, int]:
     """Number of packets in each direction.
 
     Returns: {"client_to_server": ..., "server_to_client": ...}
+
+    How it works: split the window by direction; len(table) is the number of rows, which is
+    the number of packets on that side.
     """
     return {direction: len(packets) for direction, packets in _split_by_direction(window).items()}
 
@@ -181,6 +211,8 @@ def bytes_per_direction(window: pd.DataFrame) -> dict[str, int]:
     """Total bytes (sum of frame lengths) in each direction.
 
     Returns: {"client_to_server": ..., "server_to_client": ...}
+
+    How it works: split the window by direction and add up the `length` column of each part.
     """
     # .sum() returns a numpy number; int(...) makes it a plain Python int.
     return {
@@ -190,7 +222,11 @@ def bytes_per_direction(window: pd.DataFrame) -> dict[str, int]:
 
 
 def flow_duration(window: pd.DataFrame) -> float:
-    """Seconds from the first to the last packet of the window (0.0 for a single packet)."""
+    """Seconds from the first to the last packet of the window (0.0 for a single packet).
+
+    How it works: the time of the last packet in the window minus the time of the first one.
+    With only one packet, both are the same packet, so the result is 0.
+    """
     # .iloc[0] / .iloc[-1] take the first / last value by position.
     times = window["time_epoch"]
     return round(float(times.iloc[-1] - times.iloc[0]), TIME_DECIMALS)
@@ -200,7 +236,15 @@ def flow_duration(window: pd.DataFrame) -> float:
 
 
 def basic_features(flow_packets: pd.DataFrame) -> dict[str, Any]:
-    """Compute all Section 12 features of one flow, on its first 30 packets."""
+    """Compute all Section 12 features of one flow, on its first 30 packets.
+
+    How it works:
+    1. Cut the window (the first 30 packets) once.
+    2. Call every Section 12 function on that same window and put the results in one dict.
+    3. window_packet_count is the number of REAL packets (for example 19), so the reader
+       knows that positions 20-30 are padding.
+    This dict is what the Flows tab shows and what the AI tool get_flow_features returns.
+    """
     window = first_n_packets(flow_packets)
     return {
         "window_packet_count": len(window),
@@ -228,6 +272,11 @@ def application_messages(flow_packets: pd.DataFrame, direction: int) -> list[dic
     "\\n", and parse every complete line as JSON. A line that is not a JSON object is
     skipped, so non-JSON traffic gives an empty list. The part after the last "\\n" is
     an incomplete message (the capture ended mid-message) and is ignored.
+
+    Example: if one packet carries two JSON lines, both are found. If one JSON message is
+    split over two packets, joining the bytes first puts it back together.
+    json.loads() is inside try/except, because background traffic is not JSON: those lines
+    are skipped instead of crashing the program.
     """
     sent = flow_packets[flow_packets["direction"] == direction]
     stream = b"".join(sent["tcp_payload"].tolist())
@@ -245,12 +294,20 @@ def application_messages(flow_packets: pd.DataFrame, direction: int) -> list[dic
 
 
 def _requests(flow_packets: pd.DataFrame) -> list[dict[str, Any]]:
-    """The client's messages (requests)."""
+    """The client's messages (requests).
+
+    In plain English: requests are the JSON messages sent in the +1 direction (client ->
+    server).
+    """
     return application_messages(flow_packets, config.DIRECTION_CLIENT_TO_SERVER)
 
 
 def _responses(flow_packets: pd.DataFrame) -> list[dict[str, Any]]:
-    """The server's messages (responses)."""
+    """The server's messages (responses).
+
+    In plain English: responses are the JSON messages sent in the -1 direction (server ->
+    client).
+    """
     return application_messages(flow_packets, config.DIRECTION_SERVER_TO_CLIENT)
 
 
@@ -261,6 +318,10 @@ def message_counts(flow_packets: pd.DataFrame) -> dict[str, int]:
     """Number of JSON messages each side sent (requests and responses).
 
     Unlike packet counts, this ignores handshake, ACK and FIN packets that carry no data.
+
+    How it works: len() of the list of requests and of the list of responses.
+    Example (scenario 2): the client <-> proxy flow has 3 requests; each proxy <-> server
+    flow has exactly 1.
     """
     return {
         CLIENT_TO_SERVER: len(_requests(flow_packets)),
@@ -275,6 +336,15 @@ def request_key(request: dict[str, Any]) -> tuple[str, str]:
     """The identity of a request, the same way the proxy's cache defines it.
 
     Key = (mode, stripped expression or prompt). Options are not part of the key.
+
+    How it works:
+    1. Take the mode ("calc" or "gpt").
+    2. If the data part has "expr" or "prompt", take that text and .strip() the spaces at
+       both ends, so " 2+2 " and "2+2" count as the same request.
+    3. Otherwise, json.dumps(..., sort_keys=True) turns the whole data dict into text with
+       the keys in a fixed order, so two equal dicts always give the same text.
+    The result is a tuple such as ("calc", "sqrt(16)"). Tuples can be dict keys, which
+    repeated_requests() needs.
     """
     mode = str(request.get("mode", ""))
     data = request.get("data", {})
@@ -290,6 +360,9 @@ def repeated_requests(flow_packets: pd.DataFrame) -> int:
     """How many requests were exact repeats of an earlier request in the same flow.
 
     Example: sqrt(16), sqrt(16), 2*5 -> 1 repeat.
+
+    Worked example: keys {(calc, sqrt(16)): 2, (calc, 2*5): 1} -> (2 - 1) + (1 - 1) = 1
+    repeat.
     """
     # Counter counts how many times each key appears: {key_a: 2, key_b: 1}.
     key_counts = Counter(request_key(request) for request in _requests(flow_packets))
@@ -306,6 +379,14 @@ def cache_hits(flow_packets: pd.DataFrame) -> dict[str, int]:
     proxy_cache_hits:  responses with meta.proxy_cache == true (the proxy answered).
     server_cache_hits: responses with meta.from_cache == true (the server answered
                        from its own cache).
+
+    How it works:
+    1. Go over every response and read its "meta" part (a dict inside the JSON).
+    2. meta.proxy_cache is true: the proxy answered from its cache, so add 1 to proxy_hits.
+    3. meta.from_cache is true: the server answered from its own cache, so add 1 to
+       server_hits.
+    "is True" accepts only a real JSON true, not the text "true". The isinstance() check
+    skips a broken "meta" instead of crashing.
     """
     proxy_hits = 0
     server_hits = 0
@@ -327,6 +408,12 @@ def error_responses(flow_packets: pd.DataFrame) -> dict[str, Any]:
     """How many responses were errors ("ok": false), and how often each error code appeared.
 
     Example (scenario 3): {"error_count": 1, "error_codes": {"SERVER_UNAVAILABLE": 1}}
+
+    How it works:
+    1. Go over every response. "ok": false means it is an error.
+    2. Read its error code (or "UNKNOWN" if there is none) and count it. Counter() is a dict
+       that counts: codes["X"] += 1 adds one to X's count.
+    3. error_count is the total of all the counts.
     """
     codes: Counter[str] = Counter()
     for response in _responses(flow_packets):
@@ -344,6 +431,9 @@ def direction_changes(flow_packets: pd.DataFrame) -> int:
     """How many times the sender switches between client and server, packet by packet.
 
     Example: directions [1, -1, 1, 1, -1] -> 3 changes.
+
+    Worked example: directions [1, -1, 1, 1, -1], previous [NaN, 1, -1, 1, 1], changed [F,
+    T, T, F, T], so 3 changes.
     """
     directions = flow_packets["direction"]
     # .shift() moves the column down one row, so each row is compared with the previous
@@ -364,6 +454,15 @@ def connection_end(flow_packets: pd.DataFrame) -> str:
     closed (FIN) - a normal close with FIN
     open    - no FIN or RST in the capture (still open when the recording stopped)
     not TCP - UDP flows have no connection to end
+
+    How it works:
+    1. If no packet has TCP flags (all missing), it is a UDP flow, so "not TCP".
+    2. Build True/False columns for SYN, ACK, RST and FIN. .any() means "at least one packet
+       has it".
+    3. Check in this order: refused (an RST, a SYN, but never a SYN-ACK, so the server never
+       accepted), then reset (any other RST), then closed (a FIN), else open.
+    Quiz tip: the order matters. A refused connection also has an RST, so "refused" must be
+    tested before "reset".
     """
     if flow_packets["tcp_flags"].isna().all():
         return END_NOT_TCP
@@ -389,7 +488,13 @@ def connection_end(flow_packets: pd.DataFrame) -> str:
 
 
 def extra_features(flow_packets: pd.DataFrame) -> dict[str, Any]:
-    """Compute all Section 13 features of one flow, on the whole flow."""
+    """Compute all Section 13 features of one flow, on the whole flow.
+
+    How it works: call the six Section 13 functions on the WHOLE flow (not the 30-packet
+    window) and return them in one dict.
+    Why the whole flow: these features describe the full conversation; for example, the end
+    of a long connection is never inside its first 30 packets.
+    """
     return {
         "message_counts": message_counts(flow_packets),
         "repeated_requests": repeated_requests(flow_packets),

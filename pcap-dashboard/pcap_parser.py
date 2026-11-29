@@ -35,11 +35,19 @@ TRUNCATED_CAPTURE_WARNING = (
 
 
 class CaptureParseError(RuntimeError):
-    """Raised when tshark cannot read the file; the message is safe to show to the user."""
+    """Raised when tshark cannot read the file; the message is safe to show to the user.
+
+    In plain English: our own error type. The app catches it and shows its message on the
+    page instead of crashing.
+    """
 
 
 class TsharkNotFoundError(RuntimeError):
-    """Raised when no tshark executable can be found on this machine."""
+    """Raised when no tshark executable can be found on this machine.
+
+    In plain English: our own error type for "Wireshark's command-line tool is not
+    installed".
+    """
 
 
 @dataclass
@@ -52,6 +60,11 @@ class ParsedCapture:
         http_packets: One row per HTTP request or response frame (Pass 2).
         tls_packets: One row per frame that carries TLS (Pass 3).
         warnings: Non-blocking problems to show the user, such as a truncated file.
+
+    In plain English: the box that parse_capture() returns: the three tables plus any
+    warnings.
+    @dataclass writes __init__ for us. field(default_factory=list) gives every capture its
+    own new empty list (a shared default list would be a classic Python bug).
     """
 
     file_name: str
@@ -70,6 +83,13 @@ def find_tshark() -> str | None:
     The search order follows Section 3.1: the TSHARK_PATH variable, the shell PATH,
     then the usual macOS install locations (Wireshark.app, Homebrew on Apple Silicon,
     Homebrew on Intel).
+
+    How it works:
+    1. Build a list of places to look, in order: the TSHARK_PATH variable,
+       shutil.which("tshark") (like typing `which tshark` in a terminal), then the usual
+       macOS install paths.
+    2. Return the first one that is a real file and is executable (os.access with X_OK).
+    3. If none is found, return None, and the app shows an "install Wireshark" message.
     """
     configured_path = os.environ.get(config.TSHARK_ENV_VAR, "").strip()
     candidates: list[str | None] = [configured_path or None, shutil.which("tshark")]
@@ -81,7 +101,11 @@ def find_tshark() -> str | None:
 
 
 def get_tshark_version(tshark_path: str) -> str:
-    """Return a short version label such as "TShark 4.6.9" for the sidebar footer."""
+    """Return a short version label such as "TShark 4.6.9" for the sidebar footer.
+
+    How it works: run `tshark --version`, take the first line of its output, and the third
+    word of that line is the version number.
+    """
     completed = subprocess.run(
         [tshark_path, "--version"],
         capture_output=True, text=True, timeout=config.TSHARK_TIMEOUT_SECONDS,
@@ -94,7 +118,11 @@ def get_tshark_version(tshark_path: str) -> str:
 
 
 def _require_tshark(tshark_path: str | None) -> str:
-    """Return the given tshark path, or discover it, or raise TsharkNotFoundError."""
+    """Return the given tshark path, or discover it, or raise TsharkNotFoundError.
+
+    In plain English: use the given path, or search for tshark; if there is none, stop with
+    TsharkNotFoundError.
+    """
     resolved_path = tshark_path or find_tshark()
     if resolved_path is None:
         raise TsharkNotFoundError("tshark was not found on this machine.")
@@ -110,6 +138,17 @@ def _run_tshark(tshark_path: str, arguments: list[str]) -> tuple[str, list[str]]
     Arguments are passed as a list, never through a shell, so a file name can never be
     interpreted as a command. A file that tshark reports as "cut short" still produces
     usable output, so it becomes a warning instead of an error (Section 5.4).
+
+    How it works:
+    1. Build the command as a list: tshark, the reassembly options, then the arguments.
+    2. subprocess.run() runs it. capture_output=True collects its normal output (stdout) and
+       its error output (stderr) as text; timeout stops it after 120 seconds.
+    3. "cut short" in stderr means the file was truncated: the output is still usable, so
+       this only adds a warning.
+    4. Any other failure (non-zero exit code) becomes a CaptureParseError with a short,
+       readable message.
+    Quiz tip (security): the command is a list, not one shell string, so a file name can
+    never be run as a command.
     """
     command = [tshark_path, *config.TSHARK_REASSEMBLY_PREFS, *arguments]
     try:
@@ -135,7 +174,10 @@ def _run_tshark(tshark_path: str, arguments: list[str]) -> tuple[str, list[str]]
 
 
 def _field_arguments(field_names: list[str]) -> list[str]:
-    """Turn ["a", "b"] into ["-e", "a", "-e", "b"] for tshark."""
+    """Turn ["a", "b"] into ["-e", "a", "-e", "b"] for tshark.
+
+    Why: tshark needs "-e" before every field name it should print.
+    """
     arguments: list[str] = []
     for field_name in field_names:
         arguments.extend(["-e", field_name])
@@ -151,6 +193,14 @@ def _local_timezone() -> tzinfo:
     Wireshark shows times in local time. A fixed UTC offset would be wrong for
     captures taken on the other side of a daylight-saving change, so we prefer the
     named zone that macOS links from /etc/localtime (e.g. "Asia/Jerusalem").
+
+    How it works:
+    1. Use the TZ environment variable if it is set.
+    2. Otherwise follow the /etc/localtime link (on macOS it points to a file such as
+       .../zoneinfo/Asia/Jerusalem) and take the part after "zoneinfo/".
+    3. Turn the name into a ZoneInfo zone. If that fails, fall back to the computer's
+       current UTC offset.
+    Why: Wireshark shows local time, and a named zone also knows the daylight-saving rules.
     """
     zone_name = os.environ.get("TZ", "")
     if not zone_name:
@@ -173,9 +223,20 @@ def _epoch_strings_to_local_datetimes(epoch_strings: pd.Series) -> pd.Series:
     The conversion goes through integer nanoseconds instead of float seconds, because
     a float cannot hold ten integer digits plus nine decimals exactly and the
     displayed microseconds would otherwise be off by one in some rows.
+
+    How it works:
+    1. .map(to_nanoseconds) runs the inner function on every value: "1793711401.975303000"
+       becomes one whole number of nanoseconds.
+    2. pd.to_datetime(..., unit="ns", utc=True) turns those numbers into UTC dates and
+       times.
+    3. .dt.tz_convert(...) moves them to the local time zone, as Wireshark shows them.
     """
     def to_nanoseconds(epoch_text: str) -> int:
-        """Split "seconds.fraction" and combine both parts as whole nanoseconds."""
+        """Split "seconds.fraction" and combine both parts as whole nanoseconds.
+
+        Example: "12.5" -> seconds "12" and fraction "5"; ljust(9, "0") pads the fraction to
+        9 digits ("500000000"), so the result is 12 * 1,000,000,000 + 500,000,000.
+        """
         whole_seconds, _, fraction = epoch_text.partition(".")
         return int(whole_seconds) * 1_000_000_000 + int(fraction.ljust(9, "0")[:9] or "0")
 
@@ -185,22 +246,43 @@ def _epoch_strings_to_local_datetimes(epoch_strings: pd.Series) -> pd.Series:
 
 
 def _to_nullable_int(values: pd.Series) -> pd.Series:
-    """Convert strings to a nullable integer column (empty string becomes <NA>)."""
+    """Convert strings to a nullable integer column (empty string becomes <NA>).
+
+    How it works:
+    1. .replace("", None) marks empty cells as missing.
+    2. pd.to_numeric() turns text into numbers; errors="coerce" turns anything unreadable
+       into missing instead of crashing.
+    3. astype("Int64") (capital I) is pandas' integer type that ALLOWS missing values
+       (<NA>). A normal int column cannot hold a missing value; a UDP packet, for example,
+       has no tcp.stream.
+    """
     return pd.to_numeric(values.replace("", None), errors="coerce").astype("Int64")
 
 
 def _to_float(values: pd.Series) -> pd.Series:
-    """Convert strings to floats (empty string becomes NaN)."""
+    """Convert strings to floats (empty string becomes NaN).
+
+    Like _to_nullable_int, but for decimal numbers. A missing value becomes NaN ("not a
+    number").
+    """
     return pd.to_numeric(values.replace("", None), errors="coerce").astype("float64")
 
 
 def _hex_to_nullable_int(values: pd.Series) -> pd.Series:
-    """Convert hex strings such as "0x0012" to a nullable integer column ("" becomes <NA>)."""
+    """Convert hex strings such as "0x0012" to a nullable integer column ("" becomes <NA>).
+
+    How it works: int(text, 16) reads a hexadecimal number, for example "0x0012" -> 18 = SYN
+    (2) + ACK (16). An empty value (a non-TCP packet) becomes <NA>.
+    """
     return values.map(lambda text: int(text, 16) if text else None).astype("Int64")
 
 
 def _hex_to_bytes(hex_text: str) -> bytes:
-    """Convert tshark's hex dump of a payload ("7b226d...0a") to raw bytes (b"" if empty)."""
+    """Convert tshark's hex dump of a payload ("7b226d...0a") to raw bytes (b"" if empty).
+
+    Example: bytes.fromhex("7b22") -> b'{"' (the start of a JSON message). Text that is not
+    valid hex becomes b"".
+    """
     try:
         return bytes.fromhex(hex_text)
     except ValueError:
@@ -209,7 +291,12 @@ def _hex_to_bytes(hex_text: str) -> bytes:
 
 
 def _first_non_empty(*columns: pd.Series) -> pd.Series:
-    """Row by row, take the first column that has a value (used for IPv4/IPv6/MAC)."""
+    """Row by row, take the first column that has a value (used for IPv4/IPv6/MAC).
+
+    How it works: start with the first column. result.where(condition, fallback) keeps a
+    value where the condition is True and takes the fallback where it is False. So every
+    empty cell is filled from the next column: IPv4, else IPv6, else the MAC address.
+    """
     result = columns[0].copy()
     for fallback in columns[1:]:
         result = result.where(result != "", fallback)
@@ -221,6 +308,9 @@ def _protocol_from_frame_protocols(frame_protocols: str) -> str:
 
     Used only if `_ws.col.protocol` is empty. Payload tokens such as "data" are skipped
     so that the result names the protocol rather than the content type (Section 5.1).
+
+    How it works: walk the tokens from the last to the first, skip content names such as
+    "data" or "json", and return the first real protocol name in upper case.
     """
     for token in reversed(frame_protocols.split(":")):
         if token in config.IGNORED_PROTOCOL_TOKENS:
@@ -237,6 +327,12 @@ def decode_http_body(hex_body: str) -> tuple[str, bool, int]:
     Returns:
         (preview_text, was_truncated, body_size_in_bytes). Bodies that are not valid
         UTF-8 text are shown as "<binary, N bytes>" rather than as unreadable bytes.
+
+    How it works:
+    1. Turn the hex text into bytes.
+    2. Try to read the bytes as UTF-8 text. If that fails, or the text has a zero byte, it
+       is binary (an image, for example), so show "<binary, N bytes>".
+    3. Keep the first 4096 characters and report whether the body was cut.
     """
     if not hex_body:
         return "", False, 0
@@ -261,7 +357,15 @@ def decode_http_body(hex_body: str) -> tuple[str, bool, int]:
 
 
 def _read_fields_output(tsv_text: str, field_names: list[str]) -> pd.DataFrame:
-    """Read `-T fields` output into a DataFrame where every cell is a string."""
+    """Read `-T fields` output into a DataFrame where every cell is a string.
+
+    How it works:
+    1. pd.read_csv() reads tshark's tab-separated text into a table. dtype=str keeps every
+       cell as text; keep_default_na=False keeps empty cells as "" instead of NaN;
+       QUOTE_NONE treats quote characters as normal characters.
+    2. Any requested field tshark left out is added as an empty column, so later code can
+       rely on every column existing.
+    """
     if not tsv_text.strip():
         return pd.DataFrame(columns=field_names, dtype=str)
     raw = pd.read_csv(
@@ -283,6 +387,14 @@ def _read_json_output(
     tshark wraps every field in a list. Fields that can repeat in a frame are kept as
     lists; every other field is reduced to its first value (Section 5.2). Missing
     fields become "" (or [] for list fields), so later code never has to check for None.
+
+    How it works:
+    1. json.loads() turns tshark's JSON text into a Python list, one item per packet.
+    2. The fields of a packet are under ["_source"]["layers"], and tshark puts every value
+       in a list.
+    3. Fields that can repeat in a frame (header lines, for example) stay lists; every other
+       field keeps only its first value, or "" if missing.
+    4. pd.DataFrame(rows) turns the list of dicts into a table, one row per packet.
     """
     stripped = json_text.strip()
     packets_json = json.loads(stripped) if stripped else []
@@ -304,7 +416,17 @@ def _read_json_output(
 
 
 def _build_packets_frame(raw: pd.DataFrame) -> pd.DataFrame:
-    """Turn raw Pass 1 strings into the typed `packets` DataFrame (Section 5.1)."""
+    """Turn raw Pass 1 strings into the typed `packets` DataFrame (Section 5.1).
+
+    How it works:
+    1. Build a new table column by column from tshark's text columns, converting each to the
+       right type: numbers, times, addresses and bytes.
+    2. Addresses: IPv4, else IPv6, else MAC. Ports: TCP, else UDP.
+    3. V2 columns: tcp_flags (hex text -> number), tcp_payload_len (missing -> 0) and
+       tcp_payload (hex text -> raw bytes, our JSON messages).
+    4. protocol: Wireshark's Protocol column, or, if that is empty, a name worked out from
+       frame.protocols.
+    """
     packets = pd.DataFrame({
         "frame_number": _to_nullable_int(raw["frame.number"]),
         "time_epoch": _to_float(raw["frame.time_epoch"]),
@@ -334,7 +456,18 @@ def _build_packets_frame(raw: pd.DataFrame) -> pd.DataFrame:
 
 
 def _build_http_frame(raw: pd.DataFrame) -> pd.DataFrame:
-    """Turn raw Pass 2 values into the typed `http_packets` DataFrame (Section 5.2)."""
+    """Turn raw Pass 2 values into the typed `http_packets` DataFrame (Section 5.2).
+
+    How it works:
+    1. One row per HTTP request or response frame. is_request is True when the http.request
+       field is not empty.
+    2. header_lines: for each row take the request lines or the response lines, and remove
+       the line endings. zip() walks three columns together, row by row.
+    3. decode_http_body() gives a (preview, truncated, size) tuple per row, split here into
+       three columns.
+    4. The wireshark_* columns are Wireshark's own request/response links. They are used
+       only for the "Matches Wireshark" cross-check, never for the pairing itself.
+    """
     body_previews = raw["http.file_data"].map(decode_http_body)
     is_request = raw["http.request"] != ""
     # A frame holds request headers or response headers, never both.
@@ -383,9 +516,17 @@ def _build_http_frame(raw: pd.DataFrame) -> pd.DataFrame:
 
 
 def _build_tls_frame(raw: pd.DataFrame) -> pd.DataFrame:
-    """Turn raw Pass 3 values into the typed `tls_packets` DataFrame (Section 5.3)."""
+    """Turn raw Pass 3 values into the typed `tls_packets` DataFrame (Section 5.3).
+
+    In plain English: one row per frame that carries TLS. Most columns hold lists, because
+    one frame can carry several TLS records.
+    """
     def to_int_list(values: list[str]) -> list[int]:
-        """Convert tshark's number strings, decimal or hex such as "0x0303", to ints."""
+        """Convert tshark's number strings, decimal or hex such as "0x0303", to ints.
+
+        int(value, 0) works out the base by itself: "771" -> 771 and "0x0303" -> 771 (TLS
+        1.2).
+        """
         return [int(value, 0) for value in values if value]
 
     return pd.DataFrame({
@@ -421,6 +562,17 @@ def parse_capture(file_path: str, file_name: str, tshark_path: str | None = None
     Raises:
         TsharkNotFoundError: tshark is not installed.
         CaptureParseError: the file is not a readable capture.
+
+    How it works:
+    1. Find tshark.
+    2. Pass 1: every packet, as tab-separated fields -> the `packets` table (used by
+       Overview and Flows).
+    3. Pass 2: only HTTP (-Y http), as JSON. "-2" makes tshark read the file twice, so it
+       can link each request to its response -> `http_packets`.
+    4. Pass 3: only TLS -> `tls_packets` (used by HTTP vs HTTPS).
+    5. Return everything in one ParsedCapture.
+    Quiz tip: we use tshark (Wireshark's own engine) rather than our own parser, so frame
+    numbers and reassembly are exactly what Wireshark shows.
     """
     tshark = _require_tshark(tshark_path)
     warnings: list[str] = []
@@ -460,6 +612,9 @@ def follow_http_stream(file_path: str, stream_id: int, tshark_path: str | None =
     """Return tshark's "Follow HTTP Stream" text for one TCP stream (Section 6.6).
 
     This is the command-line equivalent of Wireshark's Analyze > Follow > HTTP Stream.
+
+    How it works: runs tshark with -z follow,http,ascii,<stream>. -q (quiet) prints only the
+    followed conversation, not every packet.
     """
     tshark = _require_tshark(tshark_path)
     output, _ = _run_tshark(tshark, [

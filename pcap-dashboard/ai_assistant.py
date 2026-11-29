@@ -30,7 +30,9 @@ from pcap_parser import ParsedCapture
 # printed, logged or stored anywhere else.
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
-# Section 8.3: rules 1-7 are the V1 prompt, verbatim; rules 8-9 were added in V2 for flows.
+# Section 8.3: rules 1-7 are the V1 prompt, verbatim; rules 8-10 were added in V2 for flows.
+# Rule 10 was added after a test where "Which request failed?" on scenario 3 was answered
+# from unrelated HTTP background traffic instead of the Assignment 2 flows.
 SYSTEM_PROMPT = """You are a network traffic analyst assistant inside a PCAP dashboard.
 You answer questions about ONE loaded capture file, using ONLY the data returned by the provided tools.
 
@@ -43,13 +45,16 @@ Rules:
 6. If the question is ambiguous (e.g., which stream or which host), state the assumption you made.
 7. Answer in English.
 8. For questions about flows, connections, clients and servers, packet directions or flow features (sizes, IAT, bytes per direction, requests, cache hits, errors, how a connection ended), use list_flows and get_flow_features.
-9. Ports 5554 (proxy) and 5555 (server) belong to the Assignment 2 system; other flows are unrelated background traffic."""
+9. Ports 5554 (proxy) and 5555 (server) belong to the Assignment 2 system; other flows are unrelated background traffic.
+10. If the capture has flows on ports 5554/5555, questions about requests, responses, errors, failures or the cache refer to the Assignment 2 JSON protocol: answer them with list_flows and get_flow_features. HTTP transactions in such a capture are unrelated background traffic; mention them only if the user asks about HTTP."""
 
 STEP_LIMIT_MESSAGE = "The question could not be answered within the allowed number of steps."
 MISSING_KEY_MESSAGE = "Add GROQ_API_KEY to the .env file to enable questions."
 
 # Section 8.4: finds "frame 12", "frames 12, 15" and "frames 12, 15 and 18".
-FRAME_CITATION_PATTERN = re.compile(r"\bframes?\s+([\d,\s]+(?:and\s+\d+)?)", re.IGNORECASE)
+# V2: also ranges such as "frames 282-289" or "frames 3091‑3539" (any hyphen or dash,
+# ‐-―), so that BOTH ends of a range are checked, not only the first number.
+FRAME_CITATION_PATTERN = re.compile(r"\bframes?\s+([\d,\s\-‐-―]+(?:and\s+\d+)?)", re.IGNORECASE)
 
 
 # --- Context and records ----------------------------------------------------------------
@@ -63,6 +68,9 @@ class AnalysisContext:
         capture: The loaded capture.
         transactions: Its matched HTTP transactions (from analysis.match_transactions).
         comparison_capture: The optional second capture from the HTTP vs HTTPS tab.
+
+    In plain English: everything a tool is allowed to read, bundled into one object and
+    passed to every tool call.
     """
 
     capture: ParsedCapture
@@ -72,7 +80,11 @@ class AnalysisContext:
 
 @dataclass
 class ToolCallRecord:
-    """One tool call made while answering a question (shown in the "Tool calls" expander)."""
+    """One tool call made while answering a question (shown in the "Tool calls" expander).
+
+    In plain English: a record of one tool call (name, arguments, result), shown under each
+    answer so the user can see how it was found.
+    """
 
     name: str
     arguments: dict[str, Any]
@@ -81,7 +93,11 @@ class ToolCallRecord:
 
 @dataclass
 class AssistantAnswer:
-    """Everything the UI needs to show one answer and how it was derived."""
+    """Everything the UI needs to show one answer and how it was derived.
+
+    In plain English: what answer_question() returns: the text, the tool calls, the evidence
+    table, any unverified frame numbers, and whether it is an error message.
+    """
 
     text: str
     tool_calls: list[ToolCallRecord] = field(default_factory=list)
@@ -94,7 +110,12 @@ class AssistantAnswer:
 
 
 def _function_schema(name: str, description: str, properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
-    """Wrap one tool in the OpenAI-compatible format that Groq expects."""
+    """Wrap one tool in the OpenAI-compatible format that Groq expects.
+
+    In plain English: describes one tool to the model: its name, what it does and which
+    arguments it takes (in JSON Schema format). The model reads these descriptions to decide
+    which tool to call.
+    """
     return {
         "type": "function",
         "function": {
@@ -187,17 +208,26 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 
 
 def _optional_text(value: Any) -> str | None:
-    """Accept a string argument from the model, treating "" and null as "not given"."""
+    """Accept a string argument from the model, treating "" and null as "not given".
+
+    Why: the model sometimes sends "" or null for "not given"; both become None.
+    """
     return str(value) if value not in (None, "") else None
 
 
 def _optional_integer(value: Any) -> int | None:
-    """Accept an integer argument from the model, which sometimes sends it as a string."""
+    """Accept an integer argument from the model, which sometimes sends it as a string.
+
+    Example: "5" -> 5, 5 -> 5, "" or null -> None.
+    """
     return int(value) if value not in (None, "") else None
 
 
 def _optional_bool(value: Any) -> bool | None:
-    """Accept a boolean argument from the model, which sometimes sends "true"/"false" as text."""
+    """Accept a boolean argument from the model, which sometimes sends "true"/"false" as text.
+
+    Example: "true" -> True, "false" -> False, true -> True, "" or null -> None.
+    """
     if value in (None, ""):
         return None
     if isinstance(value, str):
@@ -253,6 +283,13 @@ def execute_tool(name: str, raw_arguments: str | None, context: AnalysisContext)
 
     Returns:
         (parsed arguments, tool result with "result" and "evidence")
+
+    How it works:
+    1. json.loads() turns the model's argument text into a dict.
+    2. TOOL_FUNCTIONS[name] finds the Python function for this tool name.
+    3. Call it with the context and the arguments.
+    4. Any problem (bad JSON, unknown tool, wrong argument) returns an error dict instead of
+       crashing. The model sees the error and can try again.
     """
     try:
         arguments = json.loads(raw_arguments) if raw_arguments else {}
@@ -274,7 +311,13 @@ def execute_tool(name: str, raw_arguments: str | None, context: AnalysisContext)
 
 
 def collect_evidence(tool_calls: list[ToolCallRecord]) -> list[dict[str, Any]]:
-    """Union of the evidence of every tool call in this turn, de-duplicated, sorted by frame."""
+    """Union of the evidence of every tool call in this turn, de-duplicated, sorted by frame.
+
+    How it works: go over the result of every tool call; setdefault() with the key (frame,
+    detail) keeps one copy of each item; then sort by frame.
+    Quiz tip: the Evidence table is built by the PROGRAM from tool results, not from the
+    model's text, so the model cannot invent evidence.
+    """
     unique_items: dict[tuple[int, str], dict[str, Any]] = {}
     for call in tool_calls:
         for item in call.result.get("evidence", []):
@@ -283,7 +326,16 @@ def collect_evidence(tool_calls: list[ToolCallRecord]) -> list[dict[str, Any]]:
 
 
 def extract_cited_frames(answer_text: str) -> list[int]:
-    """Return every frame number the answer cites, in order of first appearance."""
+    """Return every frame number the answer cites, in order of first appearance.
+
+    How it works:
+    1. The regular expression FRAME_CITATION_PATTERN finds "frame" or "frames" followed by
+       numbers, commas, dashes and "and".
+    2. re.findall() then picks every number out of that text.
+    3. Each number is added once, in the order it first appears.
+    Example: "(frames 282-289, 300)" -> [282, 289, 300]. Since V2 both ends of a range are
+    read.
+    """
     cited: list[int] = []
     for match in FRAME_CITATION_PATTERN.finditer(answer_text):
         for number in re.findall(r"\d+", match.group(1)):
@@ -293,7 +345,13 @@ def extract_cited_frames(answer_text: str) -> list[int]:
 
 
 def find_unverified_frames(answer_text: str, evidence: list[dict[str, Any]]) -> list[int]:
-    """Frames cited by the model that no tool returned as evidence (possible hallucination)."""
+    """Frames cited by the model that no tool returned as evidence (possible hallucination).
+
+    How it works: make a set of the frames in the evidence, then return every cited frame
+    that is not in it. The app shows each one as "Unverified reference: frame N".
+    Quiz tip: this is our protection against hallucination; a frame number the model made up
+    is flagged on screen.
+    """
     evidence_frames = {item["frame"] for item in evidence}
     return [frame for frame in extract_cited_frames(answer_text) if frame not in evidence_frames]
 
@@ -302,17 +360,27 @@ def find_unverified_frames(answer_text: str, evidence: list[dict[str, Any]]) -> 
 
 
 def is_configured() -> bool:
-    """True when a Groq API key is available (the key value itself is never exposed)."""
+    """True when a Groq API key is available (the key value itself is never exposed).
+
+    In plain English: True when GROQ_API_KEY is set (read from .env at startup).
+    """
     return bool(os.environ.get(config.GROQ_API_KEY_ENV_VAR, "").strip())
 
 
 def get_model_name() -> str:
-    """The Groq model to use: GROQ_MODEL from .env, or the default from config."""
+    """The Groq model to use: GROQ_MODEL from .env, or the default from config.
+
+    In plain English: the model from GROQ_MODEL in .env, or openai/gpt-oss-120b by default.
+    """
     return os.environ.get(config.GROQ_MODEL_ENV_VAR, "").strip() or config.DEFAULT_GROQ_MODEL
 
 
 def describe_api_error(error: Exception, model: str) -> str:
-    """Turn a Groq SDK exception into one readable sentence (never including the key)."""
+    """Turn a Groq SDK exception into one readable sentence (never including the key).
+
+    How it works: isinstance() checks which kind of error Groq raised (wrong key, rate
+    limit, unknown model, no internet, bad request) and returns a matching sentence.
+    """
     if isinstance(error, groq.AuthenticationError):
         return "The Groq API key was rejected. Check GROQ_API_KEY in the .env file."
     if isinstance(error, groq.RateLimitError):
@@ -328,7 +396,11 @@ def describe_api_error(error: Exception, model: str) -> str:
 
 
 def _assistant_message_with_tool_calls(message: Any) -> dict[str, Any]:
-    """Convert the SDK's assistant message into the dict format sent back to Groq."""
+    """Convert the SDK's assistant message into the dict format sent back to Groq.
+
+    Why: the API needs the conversation to contain the model's own tool request before the
+    tool results that answer it. This turns the SDK's message object into that plain dict.
+    """
     return {
         "role": "assistant",
         "content": message.content or "",
@@ -356,6 +428,21 @@ def answer_question(
         context: The capture data the tools may read.
         history: Earlier {"role", "content"} turns for this file (text only, no tool data).
         client: A Groq client; created from GROQ_API_KEY when omitted (tests pass a fake).
+
+    How it works (the tool loop):
+    1. Create the Groq client from the API key.
+    2. messages = the system prompt + the earlier chat (text only) + the new question.
+    3. Send the messages and the list of tools to Groq. temperature=0 makes the answers as
+       repeatable as possible.
+    4. If the model answers with text only (no tool calls), we are done: collect the
+       evidence, run the citation check, return.
+    5. Otherwise run every tool it asked for, add each result to the messages as a "tool"
+       message (with the matching tool_call_id), and go around the loop again so the model
+       can read the results.
+    6. At most 5 tool rounds; after that the step-limit message is returned. Groq errors
+       become a readable sentence.
+    Quiz tip: the model never receives the capture file or packets, only the JSON results of
+    our own deterministic functions.
     """
     model = get_model_name()
     if client is None:
@@ -426,7 +513,11 @@ MAX_TRANSACTIONS_FOR_MODEL = 20
 
 @dataclass
 class NarrativeResult:
-    """The AI summary of a Capture report, with the evidence it cites and the citation check."""
+    """The AI summary of a Capture report, with the evidence it cites and the citation check.
+
+    In plain English: the AI summary of the Capture report, the evidence behind the frames
+    it cites, and the unverified frames.
+    """
 
     text: str
     evidence: list[dict[str, Any]] = field(default_factory=list)
@@ -441,9 +532,17 @@ def facts_for_model(facts: dict[str, Any]) -> dict[str, Any]:
     and are not needed to cite a frame), the term glossary, which contains no capture
     data, is left out, and at most MAX_TRANSACTIONS_FOR_MODEL transactions are listed,
     with a note giving the total. No facts are added.
+
+    How it works: compact() copies the facts but trims each evidence item to its frame and
+    detail and leaves out the glossary. Then at most 20 transactions are kept, with a note
+    giving the total. The facts themselves are not changed.
     """
     def compact(node: Any) -> Any:
-        """Copy dicts and lists, trimming every evidence item to frame and detail."""
+        """Copy dicts and lists, trimming every evidence item to frame and detail.
+
+        It is recursive: it calls itself for every value inside a dict or list, so it
+        reaches evidence lists at any depth.
+        """
         if isinstance(node, dict):
             return {
                 key: ([{"frame": item["frame"], "detail": item["detail"]} for item in value]
@@ -474,6 +573,12 @@ def generate_report_narrative(facts: dict[str, Any], client: Any | None = None) 
     Args:
         facts: The output of report.build_report_facts().
         client: A Groq client; created from GROQ_API_KEY when omitted (tests pass a fake).
+
+    How it works:
+    1. Send ONE request without tools: the summary system prompt + the facts JSON (written
+       without spaces, to use fewer tokens).
+    2. Run the same citation check as the Ask AI tab, against every frame in the facts.
+    3. Return the text, the evidence for the frames it cites, and any unverified frames.
     """
     model = get_model_name()
     if client is None:

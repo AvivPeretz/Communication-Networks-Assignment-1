@@ -48,7 +48,13 @@ footer {visibility: hidden;}
 
 @st.cache_resource
 def detect_parser() -> tuple[str | None, str | None]:
-    """Find tshark and its version once per server process, and log the result."""
+    """Find tshark and its version once per server process, and log the result.
+
+    Background: Streamlit re-runs this whole file from the top every time the user clicks
+    something.
+    @st.cache_resource makes this function run only ONCE per server process, so tshark is
+    not searched for again on every click.
+    """
     tshark_path = pcap_parser.find_tshark()
     if tshark_path is None:
         logger.warning("tshark was not found.")
@@ -63,6 +69,13 @@ def store_upload(uploaded_file: UploadedFile) -> tuple[str, str]:
 
     tshark needs a real file on disk. The path is remembered per SHA-256 so that
     Streamlit's frequent reruns do not keep writing new temporary files.
+
+    How it works:
+    1. Read the uploaded bytes and compute their SHA-256 hash, a fingerprint of the content.
+    2. st.session_state is memory that survives the re-runs. It remembers the temporary file
+       written for each fingerprint.
+    3. Only if there is no file yet for this fingerprint, write one with
+       tempfile.NamedTemporaryFile.
     """
     file_bytes = uploaded_file.getvalue()
     sha256 = hashlib.sha256(file_bytes).hexdigest()
@@ -81,17 +94,27 @@ def load_capture(sha256: str, file_name: str, _file_path: str, _tshark_path: str
 
     Arguments starting with "_" are excluded from Streamlit's cache key: the temporary
     path changes between sessions, but the content (and therefore the result) does not.
+
+    How it works: @st.cache_data remembers the result for each set of arguments. The same
+    file content (same SHA-256) is parsed by tshark only once, even across re-runs.
     """
     return pcap_parser.parse_capture(_file_path, file_name, _tshark_path)
 
 
 def show_notice(message: str) -> None:
-    """Show a plain-text notice (no colored alert boxes, per the visual constraints)."""
+    """Show a plain-text notice (no colored alert boxes, per the visual constraints).
+
+    In plain English: messages are shown as normal text, without colored boxes.
+    """
     st.markdown(message)
 
 
 def reset_state_for_new_file(sha256: str) -> None:
-    """Clear the AI conversation and selections when a different file is loaded."""
+    """Clear the AI conversation and selections when a different file is loaded.
+
+    How it works: when the SHA-256 differs from the active file's, a new file was uploaded,
+    so the chat history is emptied.
+    """
     if st.session_state.get("active_sha256") != sha256:
         st.session_state["active_sha256"] = sha256
         st.session_state["chat_history"] = []
@@ -101,7 +124,12 @@ def reset_state_for_new_file(sha256: str) -> None:
 
 
 def build_traffic_chart(traffic: pd.DataFrame) -> go.Figure:
-    """Stacked area chart of bytes over time, one series per protocol plus "Other"."""
+    """Stacked area chart of bytes over time, one series per protocol plus "Other".
+
+    How it works: give each protocol a color from the palette, in order, with gray for
+    "Other". px.area draws a stacked area chart: Time on the x axis, Bytes on the y axis,
+    one color per protocol.
+    """
     protocol_names = [name for name in traffic["Protocol"].unique() if name != "Other"]
     color_map = {name: config.CHART_PALETTE[index] for index, name in enumerate(protocol_names)}
     color_map["Other"] = config.CHART_PALETTE[-1]
@@ -114,7 +142,11 @@ def build_traffic_chart(traffic: pd.DataFrame) -> go.Figure:
 
 
 def build_protocol_chart(protocols: pd.DataFrame) -> go.Figure:
-    """Horizontal bar chart of packet counts for the ten most common protocols."""
+    """Horizontal bar chart of packet counts for the ten most common protocols.
+
+    How it works: px.bar with orientation="h" draws horizontal bars. categoryorder="total
+    ascending" puts the biggest bar at the top.
+    """
     top_protocols = protocols.head(config.TOP_N_PROTOCOLS_IN_BAR_CHART)
     figure = px.bar(
         top_protocols, x="Packets", y="Protocol", orientation="h",
@@ -127,7 +159,12 @@ def build_protocol_chart(protocols: pd.DataFrame) -> go.Figure:
 
 
 def render_overview_tab(capture: ParsedCapture) -> None:
-    """Metrics, endpoint/protocol/conversation tables and the two charts."""
+    """Metrics, endpoint/protocol/conversation tables and the two charts.
+
+    How it works: st.columns() puts the metric cards side by side; then the endpoints and
+    protocols tables, the conversations table, and the two charts. Every number comes from
+    analysis.py.
+    """
     summary = analysis.compute_capture_summary(capture)
     if summary.packet_count == 0:
         show_notice("This capture is valid but contains no packets.")
@@ -180,7 +217,15 @@ def render_overview_tab(capture: ParsedCapture) -> None:
 def render_transactions_tab(
     capture: ParsedCapture, transactions: pd.DataFrame, file_path: str, tshark_path: str, sha256: str,
 ) -> None:
-    """Summary line, selectable transaction table, and details of the selected row."""
+    """Summary line, selectable transaction table, and details of the selected row.
+
+    How it works:
+    1. Show the counts line, and a notice if any pairing differs from Wireshark.
+    2. st.dataframe(..., on_select="rerun", selection_mode="single-row") makes the rows
+       clickable. A click re-runs the script, and selection_event.selection.rows gives the
+       clicked row's position.
+    3. Show the details of that row.
+    """
     if transactions.empty:
         st.markdown(analysis.NO_HTTP_MESSAGE)
         return
@@ -231,12 +276,20 @@ def render_transactions_tab(
 
 @st.cache_data(show_spinner=False, max_entries=64)
 def load_followed_stream(sha256: str, stream_id: int, _file_path: str, _tshark_path: str) -> str:
-    """Run tshark's Follow HTTP Stream once per file and stream (cached)."""
+    """Run tshark's Follow HTTP Stream once per file and stream (cached).
+
+    In plain English: tshark's Follow HTTP Stream is slow, so it runs once per file and
+    stream and is then remembered (@st.cache_data).
+    """
     return pcap_parser.follow_http_stream(_file_path, stream_id, _tshark_path)
 
 
 def show_key_values(rows: list[tuple[str, object]]) -> None:
-    """Show label/value pairs as a compact two-column table."""
+    """Show label/value pairs as a compact two-column table.
+
+    In plain English: a two-column Field / Value table. st.table wraps long values instead
+    of cutting them.
+    """
     table = pd.DataFrame(
         [(label, "" if value is None else str(value)) for label, value in rows],
         columns=["Field", "Value"],
@@ -247,14 +300,23 @@ def show_key_values(rows: list[tuple[str, object]]) -> None:
 
 
 def show_header_lines(header_lines: list[str]) -> None:
-    """Show HTTP header lines exactly as they appeared on the wire."""
+    """Show HTTP header lines exactly as they appeared on the wire.
+
+    In plain English: st.code shows the header lines in a fixed-width box, exactly as they
+    were sent.
+    """
     st.code("\n".join(header_lines) if header_lines else "(no header lines)", language=None, wrap_lines=True)
 
 
 def render_transaction_details(
     capture: ParsedCapture, transaction: pd.Series, file_path: str, tshark_path: str, sha256: str,
 ) -> None:
-    """Request, parameters, response, reassembly, body and Follow HTTP stream (Section 6.6)."""
+    """Request, parameters, response, reassembly, body and Follow HTTP stream (Section 6.6).
+
+    In plain English: the Request, Parameters, Response, TCP reassembly, Body preview and
+    Follow HTTP stream sections of one transaction. All values come from
+    analysis.build_transaction_details().
+    """
     details = analysis.build_transaction_details(capture, transaction)
     st.subheader(f"Transaction {details['transaction_id']}")
     if details["label"]:
@@ -340,12 +402,20 @@ FLOW_DEFINITION_TEXT = (
 
 @st.cache_data(show_spinner=False, max_entries=8)
 def load_flow_table(sha256: str, _capture: ParsedCapture) -> pd.DataFrame:
-    """Build the flow table once per file (the cache key is its SHA-256)."""
+    """Build the flow table once per file (the cache key is its SHA-256).
+
+    Why cached: building the flow table reads every packet, so it is done once per file
+    instead of on every click.
+    """
     return flows.build_flow_table(_capture.packets)
 
 
 def build_flow_display_table(flow_table: pd.DataFrame) -> pd.DataFrame:
-    """The flow table with readable column names and formatted times, for display."""
+    """The flow table with readable column names and formatted times, for display.
+
+    How it works: copies the flow table with readable column names.
+    .map(analysis.format_timestamp) formats every start and end time.
+    """
     return pd.DataFrame({
         "Flow": flow_table["flow_id"],
         "Client": flow_table["client_addr"],
@@ -363,7 +433,12 @@ def build_flow_display_table(flow_table: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_packet_vector_table(flow_packets: pd.DataFrame, basic: dict) -> pd.DataFrame:
-    """One row per position 1-30 with the Section 12 vectors; padded rows are labelled."""
+    """One row per position 1-30 with the Section 12 vectors; padded rows are labelled.
+
+    How it works: 30 rows, one per position. The Frame column has the real frame numbers,
+    then "padding" for the empty positions; the size, direction and IAT come from
+    basic_features().
+    """
     real_count = basic["window_packet_count"]
     frames = flow_packets["frame_number"].head(real_count).tolist()
     return pd.DataFrame({
@@ -376,7 +451,11 @@ def build_packet_vector_table(flow_packets: pd.DataFrame, basic: dict) -> pd.Dat
 
 
 def build_packet_size_chart(flow_packets: pd.DataFrame, real_count: int) -> go.Figure:
-    """Bar per packet: height = size, drawn up for Client → Server and down for Server → Client."""
+    """Bar per packet: height = size, drawn up for Client → Server and down for Server → Client.
+
+    How it works: size * direction makes client packets positive and server packets
+    negative, so requests are bars going up and responses are bars going down.
+    """
     window = flow_packets.head(real_count)
     chart_data = pd.DataFrame({
         "Packet": range(1, real_count + 1),
@@ -398,7 +477,10 @@ def build_packet_size_chart(flow_packets: pd.DataFrame, real_count: int) -> go.F
 
 
 def format_extra_feature(name: str, value: object) -> str:
-    """Turn one Section 13 feature value into a short readable string."""
+    """Turn one Section 13 feature value into a short readable string.
+
+    Example: {"client_to_server": 3, "server_to_client": 3} -> "3 requests, 3 responses".
+    """
     if name == "message_counts":
         requests, responses = value["client_to_server"], value["server_to_client"]
         return f"{requests} request{'s' if requests != 1 else ''}, {responses} response{'s' if responses != 1 else ''}"
@@ -412,7 +494,12 @@ def format_extra_feature(name: str, value: object) -> str:
 
 def build_payload_table(flow_packets: pd.DataFrame) -> pd.DataFrame:
     """Packets that carry application data, with the payload shown as text (the evidence
-    behind the application-layer features)."""
+    behind the application-layer features).
+
+    How it works: .map(len) gives each payload's length, and "> 0" keeps only packets that
+    carry data. .decode("utf-8") turns the bytes into readable text (bad bytes are replaced,
+    not crashed on).
+    """
     with_data = flow_packets[flow_packets["tcp_payload"].map(len) > 0]
     return pd.DataFrame({
         "Frame": with_data["frame_number"],
@@ -422,7 +509,17 @@ def build_payload_table(flow_packets: pd.DataFrame) -> pd.DataFrame:
 
 
 def render_flow_details(capture: ParsedCapture, flow: pd.Series) -> None:
-    """Section 11 summary, Section 12 basic features and Section 13 extra features of one flow."""
+    """Section 11 summary, Section 12 basic features and Section 13 extra features of one flow.
+
+    How it works:
+    1. Get the flow's packets (with directions) and compute the basic and extra features.
+    2. Section 11: client, server, which rule decided it, start, end, duration, packets,
+       bytes.
+    3. Section 12: packets and bytes per direction, duration, the size chart and the 30-row
+       vector table.
+    4. Section 13: the six extra features, each with what it describes.
+    5. The raw JSON messages, as proof.
+    """
     flow_packets = flows.get_flow_packets(capture.packets, flow["flow_id"])
     basic = features.basic_features(flow_packets)
     extra = features.extra_features(flow_packets)
@@ -479,7 +576,17 @@ def render_flow_details(capture: ParsedCapture, flow: pd.Series) -> None:
 
 
 def render_flows_tab(capture: ParsedCapture, sha256: str) -> None:
-    """Flow selector with filters (Section 11) and the features of the selected flow."""
+    """Flow selector with filters (Section 11) and the features of the selected flow.
+
+    How it works:
+    1. Load the cached flow table.
+    2. The "only our system" checkbox is on by default when the capture has flows on
+       5554/5555. The radio buttons filter TCP or UDP.
+    3. Filter the table, show it as a clickable table, and show the details of the selected
+       flow.
+    The table's key includes the filters, so changing a filter clears an old selection that
+    might point at a different row.
+    """
     flow_table = load_flow_table(sha256, capture)
     if flow_table.empty:
         st.markdown("This capture has no TCP or UDP flows.")
@@ -535,6 +642,9 @@ def render_comparison_tab(capture: ParsedCapture, tshark_path: str) -> ParsedCap
     """Visibility report for the loaded capture and an optional second one.
 
     Returns the second capture (or None) so the AI tool can include it as well.
+
+    How it works: an optional second uploader; the second file is parsed like the first
+    (with the same cache). Then one visibility table for one or both captures.
     """
     second_upload = st.file_uploader("Upload a second capture for comparison", type=CAPTURE_FILE_TYPES)
     comparison_capture: ParsedCapture | None = None
@@ -561,7 +671,11 @@ def render_comparison_tab(capture: ParsedCapture, tshark_path: str) -> ParsedCap
 
 
 def render_answer_support(answer: ai_assistant.AssistantAnswer) -> None:
-    """Show the citation check, the Evidence table and the Tool calls under an answer."""
+    """Show the citation check, the Evidence table and the Tool calls under an answer.
+
+    In plain English: under every AI answer, show any unverified frame warnings, the
+    Evidence table built from the tool results, and the list of tool calls.
+    """
     for frame in answer.unverified_frames:
         st.markdown(f"**Unverified reference: frame {frame}**")
 
@@ -592,7 +706,15 @@ CHAT_AVATARS = {"user": ":material/person:", "assistant": ":material/analytics:"
 
 
 def render_ask_tab(context: ai_assistant.AnalysisContext) -> None:
-    """A minimal question-and-answer chat grounded in the capture's tool results."""
+    """A minimal question-and-answer chat grounded in the capture's tool results.
+
+    How it works:
+    1. The chat history lives in st.session_state, so it survives re-runs.
+    2. Draw the earlier turns, then wait for a question in the chat box.
+    3. Send only the earlier question and answer TEXT as history, never capture data.
+    4. ai_assistant.answer_question() does the work; show its answer and evidence, and add
+       both turns to the history.
+    """
     if not ai_assistant.is_configured():
         st.markdown(ai_assistant.MISSING_KEY_MESSAGE)
         return
@@ -639,12 +761,18 @@ def load_report_facts(sha256: str, file_name: str, _capture: ParsedCapture) -> d
 
     The name is part of the key because the report quotes it: the same bytes uploaded
     under another name must not show the old name.
+
+    Why cached: the report facts are computed once per file and name, not on every click.
     """
     return report.build_report_facts(_capture)
 
 
 def show_evidence_table(evidence: list[dict]) -> None:
-    """The Frame / Timestamp / Relative time / Detail table used under each report section."""
+    """The Frame / Timestamp / Relative time / Detail table used under each report section.
+
+    In plain English: the Frame / Timestamp / Relative time / Detail table under each report
+    section.
+    """
     if not evidence:
         st.caption("No frames to show for this section.")
         return
@@ -658,7 +786,13 @@ def show_evidence_table(evidence: list[dict]) -> None:
 
 
 def render_report_summary(facts: dict, sha256: str) -> None:
-    """The optional AI summary: generated only on click, then kept for this file."""
+    """The optional AI summary: generated only on click, then kept for this file.
+
+    How it works: nothing is sent to the AI until the button is clicked. A successful
+    summary is kept in st.session_state under the file's SHA-256, so the same file never
+    costs a second API call. An error is shown but not kept, so the button can be clicked
+    again.
+    """
     if not ai_assistant.is_configured():
         st.caption(ai_assistant.MISSING_KEY_SUMMARY_MESSAGE)
         return
@@ -687,7 +821,11 @@ def render_report_summary(facts: dict, sha256: str) -> None:
 
 
 def render_report_tab(capture: ParsedCapture, sha256: str) -> None:
-    """A plain-language report of the whole capture, section by section, with evidence."""
+    """A plain-language report of the whole capture, section by section, with evidence.
+
+    How it works: loop over the report sections in order: a heading, the text, and an
+    Evidence expander (only when the section has evidence).
+    """
     facts = load_report_facts(sha256, capture.file_name, capture)
     # A narrower text column keeps lines at a comfortable reading length.
     text_column, _ = st.columns([3, 1])
@@ -714,7 +852,16 @@ def render_report_tab(capture: ParsedCapture, sha256: str) -> None:
 
 
 def main() -> None:
-    """Render the sidebar and, once a capture is loaded, the six tabs."""
+    """Render the sidebar and, once a capture is loaded, the six tabs.
+
+    How it works:
+    1. Page setup and the sidebar with the file uploader.
+    2. Stop with a message if tshark is missing or no file is uploaded yet.
+    3. Save the upload, clear the chat on a new file, and parse it (cached).
+    4. Create the six tabs and match the HTTP transactions once for all of them.
+    5. Fill each tab. The HTTP vs HTTPS tab is filled before Ask AI so the AI can also use a
+       second capture; the tabs still appear in the declared order.
+    """
     st.set_page_config(page_title="PCAP Dashboard", layout="wide")
     st.markdown(PAGE_CSS, unsafe_allow_html=True)
     tshark_path, version_label = detect_parser()

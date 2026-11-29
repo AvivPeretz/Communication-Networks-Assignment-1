@@ -20,14 +20,23 @@ from pcap_parser import ParsedCapture
 
 
 def format_timestamp(timestamp: pd.Timestamp | None) -> str:
-    """Format a local timestamp as "YYYY-MM-DD HH:MM:SS.ffffff" (Wireshark style)."""
+    """Format a local timestamp as "YYYY-MM-DD HH:MM:SS.ffffff" (Wireshark style).
+
+    How it works: strftime() writes a date-time as text in the given format. A missing time
+    becomes "".
+    """
     if timestamp is None or pd.isna(timestamp):
         return ""
     return timestamp.strftime(config.TIMESTAMP_DISPLAY_FORMAT)
 
 
 def make_evidence(frame: int, timestamp: pd.Timestamp, relative_time_s: float, detail: str) -> dict[str, Any]:
-    """Build one evidence item in the shape required by Section 6.7."""
+    """Build one evidence item in the shape required by Section 6.7.
+
+    In plain English: every evidence item in the project has these 4 keys: frame, timestamp,
+    relative_time_s and detail. The values are converted to plain Python numbers so the item
+    can be sent as JSON.
+    """
     return {
         "frame": int(frame),
         "timestamp": format_timestamp(timestamp),
@@ -37,7 +46,11 @@ def make_evidence(frame: int, timestamp: pd.Timestamp, relative_time_s: float, d
 
 
 def _packet_evidence(packets: pd.DataFrame, frame_number: int, detail: str) -> dict[str, Any]:
-    """Build an evidence item for a frame, looking up its time in the packets table."""
+    """Build an evidence item for a frame, looking up its time in the packets table.
+
+    How it works: packets.loc[packets["frame_number"] == frame_number] finds the row of that
+    frame, .iloc[0] takes it, and its times are copied into the evidence item.
+    """
     row = packets.loc[packets["frame_number"] == frame_number].iloc[0]
     return make_evidence(frame_number, row["timestamp"], row["time_relative"], detail)
 
@@ -47,7 +60,10 @@ def _packet_evidence(packets: pd.DataFrame, frame_number: int, detail: str) -> d
 
 @dataclass
 class CaptureSummary:
-    """The headline numbers shown in the Overview metrics row (Section 6.1)."""
+    """The headline numbers shown in the Overview metrics row (Section 6.1).
+
+    In plain English: a record holding the numbers of the Overview metrics row.
+    """
 
     file_name: str
     packet_count: int
@@ -65,6 +81,12 @@ def compute_capture_summary(capture: ParsedCapture) -> CaptureSummary:
     Wireshark's Capture File Properties uses the earliest and latest packet
     timestamps, so we use min/max. For a normally ordered capture these are simply
     the first and last frames.
+
+    How it works:
+    1. idxmin() / idxmax() return the row label of the smallest / largest time.
+    2. packets.at[row, column] reads one single cell.
+    3. Duration = latest time - earliest time, rounded to milliseconds. Total bytes = the
+       sum of all frame lengths.
     """
     packets = capture.packets
     if packets.empty:
@@ -89,7 +111,17 @@ def compute_capture_summary(capture: ParsedCapture) -> CaptureSummary:
 
 
 def compute_top_endpoints(packets: pd.DataFrame, limit: int = config.TOP_N_ENDPOINTS) -> pd.DataFrame:
-    """Return the busiest addresses, counting a packet for both its source and destination."""
+    """Return the busiest addresses, counting a packet for both its source and destination.
+
+    How it works:
+    1. groupby("src_addr"): for every source address, count its packets ("size") and add up
+       its bytes ("sum"). These are the packets it SENT.
+    2. The same with dst_addr gives the packets it RECEIVED.
+    3. join(how="outer") puts both side by side and keeps addresses that only sent or only
+       received; fillna(0) puts 0 where one side is missing.
+    4. Total = sent + received. Sort by packets (most first), with the address as a
+       tie-breaker, and keep the top 10.
+    """
     columns = ["Address", "Packets", "Bytes", "Packets sent", "Packets received"]
     if packets.empty:
         return pd.DataFrame(columns=columns)
@@ -110,7 +142,14 @@ def compute_top_endpoints(packets: pd.DataFrame, limit: int = config.TOP_N_ENDPO
 
 
 def compute_top_conversations(packets: pd.DataFrame, limit: int = config.TOP_N_CONVERSATIONS) -> pd.DataFrame:
-    """Return the busiest address pairs, ignoring direction (A->B and B->A are one pair)."""
+    """Return the busiest address pairs, ignoring direction (A->B and B->A are one pair).
+
+    How it works:
+    1. sorted(pair) puts the two addresses in a fixed order, so A->B and B->A become the
+       same pair.
+    2. groupby the pair: count the packets and add up the bytes.
+    3. Sort (most packets first) and keep the top 10.
+    """
     columns = ["Address A", "Address B", "Packets", "Bytes"]
     if packets.empty:
         return pd.DataFrame(columns=columns)
@@ -133,7 +172,11 @@ def compute_top_conversations(packets: pd.DataFrame, limit: int = config.TOP_N_C
 
 
 def compute_protocol_counts(packets: pd.DataFrame) -> pd.DataFrame:
-    """Return packets, bytes and share of packets per Wireshark "Protocol" column value."""
+    """Return packets, bytes and share of packets per Wireshark "Protocol" column value.
+
+    How it works: groupby("protocol") counts packets and adds up bytes per protocol; the
+    share is packets / all packets * 100, rounded to 1 decimal.
+    """
     columns = ["Protocol", "Packets", "Bytes", "% of packets"]
     if packets.empty:
         return pd.DataFrame(columns=columns)
@@ -154,7 +197,11 @@ def compute_protocol_counts(packets: pd.DataFrame) -> pd.DataFrame:
 
 
 def choose_bucket_size(duration_s: float) -> float:
-    """Pick a time-bucket width so short and long captures both chart readably (Section 6.3)."""
+    """Pick a time-bucket width so short and long captures both chart readably (Section 6.3).
+
+    In plain English: a capture of at most 10 s uses 0.1 s buckets, up to 5 minutes uses 1
+    s, and longer captures use 10 s, so the chart is never too crowded or too empty.
+    """
     if duration_s <= 10:
         return 0.1
     if duration_s <= 300:
@@ -171,6 +218,18 @@ def compute_traffic_over_time(packets: pd.DataFrame) -> tuple[pd.DataFrame, floa
 
     Returns:
         (long-format DataFrame with columns Time, Protocol, Bytes; bucket size in seconds)
+
+    How it works:
+    1. Choose the bucket size.
+    2. Find the 5 protocols with the most bytes; every other protocol is renamed "Other".
+       .where(condition, "Other") keeps the name where the condition is True.
+    3. Bucket number = time // bucket size (whole-number division), so each packet lands in
+       one time slot.
+    4. groupby bucket and protocol, and add up the bytes.
+    5. MultiIndex.from_product makes every (bucket, protocol) combination, and reindex(...,
+       fill_value=0) adds the missing ones as 0, so the chart drops to 0 instead of drawing
+       a line across gaps.
+    6. Time = capture start + bucket number * bucket size.
     """
     if packets.empty:
         return pd.DataFrame(columns=["Time", "Protocol", "Bytes"]), 0.1
@@ -214,7 +273,11 @@ TRANSACTION_TABLE_COLUMNS: list[str] = [
 
 
 def _values_equal(wireshark_value: Any, our_value: Any) -> bool:
-    """Compare two possibly-missing frame numbers; two missing values count as equal."""
+    """Compare two possibly-missing frame numbers; two missing values count as equal.
+
+    In plain English: both missing -> equal; only one missing -> not equal; otherwise
+    compare the two numbers.
+    """
     if pd.isna(wireshark_value) and pd.isna(our_value):
         return True
     if pd.isna(wireshark_value) or pd.isna(our_value):
@@ -227,6 +290,16 @@ def _transaction_record(request: pd.Series | None, response: pd.Series | None) -
 
     Addresses are always oriented client -> server, so for an orphan response the
     response's destination is shown as the source.
+
+    How it works:
+    1. Client and server come from the request (source = client). With no request, they come
+       from the response, reversed.
+    2. Response time = response time - request time, in seconds.
+    3. Cross-check: our response frame must equal Wireshark's http.response_in, and our
+       request frame Wireshark's http.request_in. If both agree, "Matches Wireshark" is
+       "Yes".
+    4. The label says when one side is missing.
+    It returns one dict, which becomes one row of the transactions table.
     """
     if request is not None:
         client_addr, client_port = request["src_addr"], request["src_port"]
@@ -288,6 +361,18 @@ def match_transactions(http_packets: pd.DataFrame) -> pd.DataFrame:
         One row per transaction, ordered and numbered by request frame (an orphan
         response is placed by its own frame). `request_index`/`response_index` point
         back to the rows of `http_packets`, for the details view.
+
+    How it works:
+    1. Sort the HTTP messages by frame and split them per TCP stream (groupby).
+    2. In each stream keep a queue (a list) of requests that have no answer yet.
+    3. A request is added to the end of the queue. A response takes the OLDEST waiting
+       request, pop(0): first in, first out (FIFO).
+    4. Requests still in the queue when the stream ends get "No response captured".
+    5. Build the table, give the number columns the Int64 type (which allows missing
+       values), sort by request frame and number the transactions from 1.
+    Quiz tip: FIFO is correct because HTTP/1.1 requires a server to answer the requests of
+    one connection in the order it received them. Wireshark's pairing is NOT used to pair,
+    only to check our result.
     """
     records: list[dict[str, Any]] = []
     ordered = http_packets.sort_values("frame_number")
@@ -318,7 +403,10 @@ def match_transactions(http_packets: pd.DataFrame) -> pd.DataFrame:
 
 
 def count_transaction_outcomes(transactions: pd.DataFrame) -> dict[str, int]:
-    """Count complete transactions, requests without a response, and orphan responses."""
+    """Count complete transactions, requests without a response, and orphan responses.
+
+    How it works: (column == value) gives True/False per row, and .sum() counts the Trues.
+    """
     return {
         "transactions": len(transactions),
         "without_response": int((transactions["label"] == NO_RESPONSE_LABEL).sum()),
@@ -336,6 +424,10 @@ def build_transaction_table(transactions: pd.DataFrame) -> pd.DataFrame:
     The table has no separate "note" column, so the two special labels are shown
     where the missing information would be: "No response captured" in Status, and
     "Response without captured request" in Method.
+
+    How it works: builds the table shown in the HTTP transactions tab, with the exact column
+    names and order. A missing response shows its label in Status; an orphan response shows
+    its label in Method. Response time is converted from seconds to milliseconds (* 1000).
     """
     status_text = [
         NO_RESPONSE_LABEL if label == NO_RESPONSE_LABEL else ("" if pd.isna(code) else str(int(code)))
@@ -375,6 +467,15 @@ def extract_parameters(request: pd.Series) -> list[dict[str, str]]:
 
     A GET form puts its fields in the URI after "?"; a POST form puts them in the
     body. Showing the location makes this difference visible (Part B, POST question).
+
+    How it works:
+    1. .partition("?") takes the part of the URI after "?" (the query string).
+    2. parse_qsl() splits "a=1&b=2" into [("a", "1"), ("b", "2")] and decodes values such as
+       %20.
+    3. Form-body fields come from tshark's urlencoded-form fields.
+    4. Each parameter is tagged with where it was found.
+    Quiz tip: this shows the GET vs POST difference: GET sends form fields in the URI, POST
+    in the body. Both are readable in plain HTTP.
     """
     parameters: list[dict[str, str]] = []
     _, _, query_string = str(request["uri"]).partition("?")
@@ -386,7 +487,11 @@ def extract_parameters(request: pd.Series) -> list[dict[str, str]]:
 
 
 def describe_reassembly(response: pd.Series) -> str:
-    """Explain whether the response arrived in one TCP segment or was reassembled."""
+    """Explain whether the response arrived in one TCP segment or was reassembled.
+
+    How it works: tshark lists the frames a reassembled message was built from. An empty
+    list means it fitted in one TCP segment; otherwise the frames are listed.
+    """
     segment_frames = list(response["tcp_segments"])
     if not segment_frames:
         return "Single TCP segment"
@@ -397,7 +502,11 @@ def describe_reassembly(response: pd.Series) -> str:
 
 
 def _optional_int(value: Any) -> int | None:
-    """Return an int, or None for a missing value, so the result is JSON-serializable."""
+    """Return an int, or None for a missing value, so the result is JSON-serializable.
+
+    Why: a missing value becomes None, which JSON writes as null; anything else becomes a
+    plain int.
+    """
     return None if pd.isna(value) else int(value)
 
 
@@ -406,6 +515,17 @@ def build_transaction_details(capture: ParsedCapture, transaction: pd.Series) ->
 
     The result contains only plain Python types, so the same dictionary feeds the UI
     and is returned unchanged to the AI by the `get_transaction_details` tool.
+
+    How it works:
+    1. request_index and response_index point back to the original rows in http_packets;
+       .loc[label] fetches each row.
+    2. Fill the dict: the request (line, frame, time, addresses, headers), the parameters,
+       the response (status, server, content type and length, headers), the reassembly and
+       the body preview.
+    3. The evidence is the request frame, the response frame and every TCP segment frame of
+       the response.
+    The same dict feeds the details panel AND the AI tool get_transaction_details, so both
+    always agree.
     """
     http_packets = capture.http_packets
     # pandas stores a missing index as NaN (not None) when the column also holds numbers,
@@ -496,7 +616,11 @@ MAX_TRANSACTIONS_PER_RESULT = 50
 
 
 def _transaction_summary(transaction: pd.Series) -> dict[str, Any]:
-    """Return the R28 fields of one transaction as plain JSON-friendly values."""
+    """Return the R28 fields of one transaction as plain JSON-friendly values.
+
+    In plain English: one row of the transactions table as a JSON-friendly dict for the AI
+    (missing values become None, seconds become milliseconds).
+    """
     response_time_s = transaction["response_time_s"]
     return {
         "transaction_id": int(transaction["transaction_id"]),
@@ -519,7 +643,11 @@ def _transaction_summary(transaction: pd.Series) -> dict[str, Any]:
 
 
 def _transaction_evidence(capture: ParsedCapture, transaction: pd.Series) -> list[dict[str, Any]]:
-    """Evidence for one transaction: its request frame and its response frame."""
+    """Evidence for one transaction: its request frame and its response frame.
+
+    In plain English: two evidence items for one transaction, its request frame and its
+    response frame, each with a short description.
+    """
     evidence: list[dict[str, Any]] = []
     request_line = f"{transaction['method']} {transaction['host']}{transaction['uri']}".strip()
     if not pd.isna(transaction["request_frame"]):
@@ -541,7 +669,11 @@ def _transaction_evidence(capture: ParsedCapture, transaction: pd.Series) -> lis
 
 
 def _many_transactions_result(capture: ParsedCapture, selected: pd.DataFrame) -> dict[str, Any]:
-    """Package a set of transactions with their evidence, capped for the model's context."""
+    """Package a set of transactions with their evidence, capped for the model's context.
+
+    How it works: keep at most 50 transactions, build a summary and evidence for each, and
+    add a note when some were left out.
+    """
     shown = selected.head(MAX_TRANSACTIONS_PER_RESULT)
     evidence = [item for _, row in shown.iterrows() for item in _transaction_evidence(capture, row)]
     result: dict[str, Any] = {
@@ -554,12 +686,20 @@ def _many_transactions_result(capture: ParsedCapture, selected: pd.DataFrame) ->
 
 
 def _no_http_result() -> dict[str, Any]:
-    """The empty answer every HTTP query returns for a capture without HTTP."""
+    """The empty answer every HTTP query returns for a capture without HTTP.
+
+    In plain English: the standard answer when the capture has no HTTP, so the AI says so
+    instead of guessing.
+    """
     return {"result": {"total_matching": 0, "note": NO_HTTP_MESSAGE}, "evidence": []}
 
 
 def normalize_host(host: str) -> str:
-    """Lower-case a Host value and strip any port ("HttpBin.org:80" -> "httpbin.org")."""
+    """Lower-case a Host value and strip any port ("HttpBin.org:80" -> "httpbin.org").
+
+    Examples: "HttpBin.org:80" -> "httpbin.org"; "[::1]:8080" -> "::1". A bare IPv6 address
+    has many colons, so it is left as it is.
+    """
     host = host.strip().lower()
     if host.startswith("["):  # IPv6 literal such as "[::1]:8080"
         return host[1:].split("]", 1)[0]
@@ -569,7 +709,12 @@ def normalize_host(host: str) -> str:
 
 
 def query_capture_summary(capture: ParsedCapture) -> dict[str, Any]:
-    """R24 values plus the top protocols and endpoints; evidence is the first and last frame."""
+    """R24 values plus the top protocols and endpoints; evidence is the first and last frame.
+
+    How it works: compute the summary and the top 5 protocols and endpoints.
+    .to_dict(orient="records") turns a table into a list of row dicts, which can be sent as
+    JSON. The evidence is the first and last frame.
+    """
     summary = compute_capture_summary(capture)
     if summary.packet_count == 0:
         return {"result": {"packet_count": 0, "note": "The capture contains no packets."}, "evidence": []}
@@ -596,7 +741,12 @@ def query_list_transactions(
     capture: ParsedCapture, transactions: pd.DataFrame,
     host: str | None = None, method: str | None = None, status_code: int | None = None,
 ) -> dict[str, Any]:
-    """Transactions filtered by host (case-insensitive, port ignored), method and status."""
+    """Transactions filtered by host (case-insensitive, port ignored), method and status.
+
+    How it works: start with all transactions and apply each filter that was given: host
+    (both sides normalized, so case and port do not matter), method (upper case) and status
+    code.
+    """
     if transactions.empty:
         return _no_http_result()
     selected = transactions
@@ -610,7 +760,11 @@ def query_list_transactions(
 
 
 def query_slowest_transactions(capture: ParsedCapture, transactions: pd.DataFrame, limit: int = 1) -> dict[str, Any]:
-    """Transactions with a response, sorted by response time, slowest first."""
+    """Transactions with a response, sorted by response time, slowest first.
+
+    How it works: dropna(subset=[...]) removes transactions without a response time,
+    sort_values(ascending=False) puts the slowest first, and head(limit) keeps the top ones.
+    """
     if transactions.empty:
         return _no_http_result()
     answered = transactions.dropna(subset=["response_time_s"])
@@ -619,7 +773,11 @@ def query_slowest_transactions(capture: ParsedCapture, transactions: pd.DataFram
 
 
 def query_status_code_counts(capture: ParsedCapture, transactions: pd.DataFrame) -> dict[str, Any]:
-    """How many transactions returned each status code, and which ones."""
+    """How many transactions returned each status code, and which ones.
+
+    How it works: groupby("status_code") makes one group per code; each group gives its
+    count and its transaction IDs. Requests without a response are counted separately.
+    """
     if transactions.empty:
         return _no_http_result()
     answered = transactions.dropna(subset=["status_code"])
@@ -641,7 +799,14 @@ def query_status_code_counts(capture: ParsedCapture, transactions: pd.DataFrame)
 def query_count_requests_by_host(
     capture: ParsedCapture, transactions: pd.DataFrame, host: str | None = None,
 ) -> dict[str, Any]:
-    """Count requests per Host header, or for one host (case-insensitive, port ignored)."""
+    """Count requests per Host header, or for one host (case-insensitive, port ignored).
+
+    How it works:
+    1. Keep transactions that have a request (an orphan response is not a request).
+    2. Normalize every host, and filter to one host if asked.
+    3. value_counts() counts how often each host appears; rename_axis/reset_index turn the
+       result into a host / request_count table.
+    """
     if transactions.empty:
         return _no_http_result()
     requests = transactions.dropna(subset=["request_frame"])
@@ -666,7 +831,11 @@ def query_count_requests_by_host(
 def query_transaction_details(
     capture: ParsedCapture, transactions: pd.DataFrame, transaction_id: int,
 ) -> dict[str, Any]:
-    """Everything shown in the details panel for one transaction (without Follow stream)."""
+    """Everything shown in the details panel for one transaction (without Follow stream).
+
+    How it works: find the row with this ID, build its details, and move (.pop) the evidence
+    list out of the details into the separate "evidence" key.
+    """
     if transactions.empty:
         return _no_http_result()
     matching = transactions[transactions["transaction_id"] == int(transaction_id)]
@@ -681,7 +850,12 @@ def query_transaction_details(
 
 
 def query_stream_summary(capture: ParsedCapture, transactions: pd.DataFrame, stream_id: int) -> dict[str, Any]:
-    """What happened in one TCP stream: its packets, timing, bytes and HTTP transactions."""
+    """What happened in one TCP stream: its packets, timing, bytes and HTTP transactions.
+
+    How it works: keep the packets of this TCP stream, read the first and last packet, add
+    up the bytes, and list the stream's transactions. The evidence is the first and last
+    packet plus every transaction frame.
+    """
     stream_packets = capture.packets[capture.packets["tcp_stream"] == int(stream_id)]
     if stream_packets.empty:
         return {"result": {"note": f"TCP stream {stream_id} does not exist in this capture."}, "evidence": []}
@@ -730,14 +904,23 @@ MAX_EVIDENCE_FRAMES_PER_CELL = 5
 
 @dataclass
 class VisibilityCell:
-    """One cell of the visibility report: what is (or is not) visible, and the proof."""
+    """One cell of the visibility report: what is (or is not) visible, and the proof.
+
+    In plain English: one statement ("Visible: ..." or "Not visible: ...") and the frame
+    numbers that prove it.
+    """
 
     text: str
     frames: list[int]
 
 
 def _https_packets(capture: ParsedCapture) -> pd.DataFrame:
-    """Packets classed as HTTPS: TCP port 443, or any frame carrying TLS records (Section 7.4)."""
+    """Packets classed as HTTPS: TCP port 443, or any frame carrying TLS records (Section 7.4).
+
+    How it works: a packet counts as HTTPS when it is on TCP port 443 OR its frame is also
+    in the TLS table (.isin() checks membership). fillna(False) treats packets without a
+    port as "not on port 443".
+    """
     packets = capture.packets
     on_https_port = packets["tcp_stream"].notna() & (
         (packets["src_port"] == config.HTTPS_PORT) | (packets["dst_port"] == config.HTTPS_PORT)
@@ -747,18 +930,30 @@ def _https_packets(capture: ParsedCapture) -> pd.DataFrame:
 
 
 def _http_packets_in_streams(capture: ParsedCapture) -> pd.DataFrame:
-    """All packets of the TCP streams in which the HTTP dissector recognized HTTP."""
+    """All packets of the TCP streams in which the HTTP dissector recognized HTTP.
+
+    How it works: find the TCP streams that carry HTTP, then keep every packet of those
+    streams, including handshake and ACK packets.
+    """
     http_streams = capture.http_packets["tcp_stream"].dropna().unique()
     return capture.packets[capture.packets["tcp_stream"].isin(http_streams)]
 
 
 def _first_frames(frames: pd.Series | list[int]) -> list[int]:
-    """The first few frame numbers, as plain ints, for an evidence cell."""
+    """The first few frame numbers, as plain ints, for an evidence cell.
+
+    In plain English: the first 5 frame numbers as plain ints, enough to prove a statement
+    without a huge list.
+    """
     return [int(frame) for frame in list(frames)[:MAX_EVIDENCE_FRAMES_PER_CELL]]
 
 
 def _describe_connections(traffic: pd.DataFrame) -> VisibilityCell:
-    """Summarize the client/server addresses and ports seen in some traffic."""
+    """Summarize the client/server addresses and ports seen in some traffic.
+
+    How it works: groupby("tcp_stream").first() takes the first packet of every stream. The
+    number of rows is the number of connections, and the first one is shown as an example.
+    """
     by_stream = traffic.dropna(subset=["tcp_stream"]).groupby("tcp_stream").first()
     if by_stream.empty:
         return VisibilityCell("No TCP connections", [])
@@ -771,7 +966,11 @@ def _describe_connections(traffic: pd.DataFrame) -> VisibilityCell:
 
 
 def _describe_sizes_and_timing(traffic: pd.DataFrame) -> VisibilityCell:
-    """Packet count, bytes and time span of some traffic: never hidden by encryption."""
+    """Packet count, bytes and time span of some traffic: never hidden by encryption.
+
+    How it works: the number of packets, the sum of their sizes, and the latest time minus
+    the earliest. Encryption never hides these.
+    """
     duration = float(traffic["time_epoch"].max() - traffic["time_epoch"].min())
     return VisibilityCell(
         f"Visible: {len(traffic)} packets, {int(traffic['length'].sum()):,} bytes over {duration:.3f} s",
@@ -784,6 +983,10 @@ def _negotiated_tls_versions(tls_packets: pd.DataFrame) -> pd.DataFrame:
 
     TLS 1.3 servers still write 1.2 in the legacy version field and announce 1.3 in
     the supported_versions extension, so the extension takes priority.
+
+    How it works: go over the TLS frames, keep only Server Hello messages (handshake type
+    2), take the version (from supported_versions first) and turn the number into a name:
+    0x0304 -> "TLS 1.3".
     """
     rows = []
     for _, packet in tls_packets.iterrows():
@@ -797,7 +1000,16 @@ def _negotiated_tls_versions(tls_packets: pd.DataFrame) -> pd.DataFrame:
 
 
 def _https_cells(capture: ParsedCapture) -> dict[str, VisibilityCell]:
-    """The visibility report from the point of view of encrypted (HTTPS) traffic."""
+    """The visibility report from the point of view of encrypted (HTTPS) traffic.
+
+    How it works: builds every report item for the encrypted traffic:
+    - connections, and sizes and timing (always visible);
+    - the server name from the TLS SNI field (dict.fromkeys removes repeats but keeps the
+      order);
+    - the TLS version per handshake;
+    - the HTTP content and form data, which are hidden inside TLS Application Data records
+      (content type 23), so they are "Not visible".
+    """
     traffic = _https_packets(capture)
     tls = capture.tls_packets
     cells = {
@@ -836,7 +1048,12 @@ def _https_cells(capture: ParsedCapture) -> dict[str, VisibilityCell]:
 
 
 def _http_cells(capture: ParsedCapture) -> dict[str, VisibilityCell]:
-    """The visibility report from the point of view of plain-text HTTP traffic."""
+    """The visibility report from the point of view of plain-text HTTP traffic.
+
+    How it works: the same report items for plain HTTP. Here the server name comes from the
+    Host header, and the method, URI, headers and parameters are all readable.
+    requests.apply(function, axis=1) runs a function on every row.
+    """
     http = capture.http_packets
     requests = http[http["is_request"]]
     traffic = _http_packets_in_streams(capture)
@@ -887,6 +1104,10 @@ def build_visibility_report(capture: ParsedCapture) -> dict[str, VisibilityCell]
 
     Traffic recognized by the HTTP dissector is HTTP; traffic on TCP 443 or with TLS
     records is HTTPS. A capture with both shows both, labeled.
+
+    In plain English: decide which kind of traffic the capture has (none, HTTP, HTTPS, or
+    both) and build the matching cells. With both, each cell joins the HTTP and HTTPS
+    statements and their frames.
     """
     has_http = not capture.http_packets.empty
     has_https = not _https_packets(capture).empty
@@ -908,7 +1129,11 @@ def build_visibility_report(capture: ParsedCapture) -> dict[str, VisibilityCell]
 
 
 def classify_capture(capture: ParsedCapture) -> str:
-    """A one-word label for a capture's web traffic: HTTP, HTTPS, HTTP and HTTPS, or none."""
+    """A one-word label for a capture's web traffic: HTTP, HTTPS, HTTP and HTTPS, or none.
+
+    In plain English: the short label shown next to each capture's file name in the HTTP vs
+    HTTPS tab.
+    """
     has_http = not capture.http_packets.empty
     has_https = not _https_packets(capture).empty
     if has_http and has_https:
@@ -917,7 +1142,12 @@ def classify_capture(capture: ParsedCapture) -> str:
 
 
 def build_visibility_table(captures: list[ParsedCapture]) -> pd.DataFrame:
-    """The comparison table: Item, Capture 1, [Capture 2], Evidence frames (Section 7.4)."""
+    """The comparison table: Item, Capture 1, [Capture 2], Evidence frames (Section 7.4).
+
+    How it works: one row per report item and one column per capture, plus an "Evidence
+    frames" column. With two captures every frame list says which capture it belongs to,
+    because frame numbers restart at 1 in every file.
+    """
     reports = [build_visibility_report(capture) for capture in captures]
     rows = []
     for item in VISIBILITY_ITEMS:
@@ -938,7 +1168,11 @@ def build_visibility_table(captures: list[ParsedCapture]) -> pd.DataFrame:
 def query_http_vs_https_visibility(
     capture: ParsedCapture, comparison_capture: ParsedCapture | None = None,
 ) -> dict[str, Any]:
-    """The visibility report for the loaded capture(s), with evidence (AI tool)."""
+    """The visibility report for the loaded capture(s), with evidence (AI tool).
+
+    In plain English: the AI tool version of the HTTP vs HTTPS tab: the same table, the
+    explanation, and an evidence item for every frame the table cites.
+    """
     captures = [capture] + ([comparison_capture] if comparison_capture is not None else [])
     result: dict[str, Any] = {
         "captures": [
@@ -962,7 +1196,11 @@ def query_http_vs_https_visibility(
 
 
 def packet_evidence(packets: pd.DataFrame, frame_number: int, detail: str) -> dict[str, Any]:
-    """Build an evidence item for any frame, with its timestamp from the packets table."""
+    """Build an evidence item for any frame, with its timestamp from the packets table.
+
+    Why public: report.py needs this helper too; a name without "_" marks it as meant for
+    other modules.
+    """
     return _packet_evidence(packets, frame_number, detail)
 
 
@@ -971,6 +1209,9 @@ def build_https_visibility(capture: ParsedCapture) -> dict[str, VisibilityCell] 
 
     This is the same logic the HTTP vs HTTPS tab uses, exposed so the Capture report
     can describe encrypted traffic without duplicating it.
+
+    In plain English: lets the Capture report reuse the HTTPS part of the visibility logic
+    instead of copying it.
     """
     if _https_packets(capture).empty:
         return None
