@@ -43,6 +43,10 @@ PACKET_FIELDS: list[str] = [
     # (FIN / RST); tcp.len and tcp.payload give the application data that the
     # segment carries, without the link, IP and TCP headers.
     "tcp.flags", "tcp.len", "tcp.payload",
+    # V3 (transport protocol): the Assignment 3 protocol runs over UDP, so the UDP
+    # payload carries its packets. udp.length is the UDP header (8 bytes) plus the
+    # payload, as declared in the header.
+    "udp.length", "udp.payload",
 ]
 
 # --- V2: TCP flag bits (values of the `tcp.flags` field) -------------------------------
@@ -68,6 +72,12 @@ DIRECTION_SERVER_TO_CLIENT = -1
 # with PADDING_VALUE so every flow gives vectors of the same length.
 FEATURE_WINDOW_PACKETS = 30
 PADDING_VALUE = 0
+
+# --- V3: transport protocol (Assignment 3, Part 2) ---------------------------------------
+
+# Size of the UDP header. udp.length counts the header too, so the payload is
+# udp.length - 8 bytes.
+UDP_HEADER_BYTES = 8
 
 HTTP_FIELDS: list[str] = [
     "frame.number", "frame.time_epoch", "frame.time_relative",
