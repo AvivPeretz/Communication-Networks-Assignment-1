@@ -183,3 +183,15 @@ def test_fast_retransmit_does_not_answer_a_timeout() -> None:
     result = run(rows, events)[2]
     assert result.status == STATUS_FAIL
     assert result.evidence[0].actual == "fast retransmit only"
+
+
+def test_queued_retransmission_answers_a_timeout_before_it_reaches_the_socket() -> None:
+    # Timeout 0.01 s, delay 50 ms: the second timeout fires while attempt 2 is still queued.
+    rows = HANDSHAKE + [data(1.10, 0), data(1.20, 0)]
+    events = [sent(1.10, 0, line=1),
+              log_event(KIND_TIMEOUT, 1.15, line=2, msg_type="DATA", seq=0),
+              log_event("queued", 1.15, line=3, msg_type="DATA", seq=0, attempt=2),
+              log_event(KIND_TIMEOUT, 1.16, line=4, msg_type="DATA", seq=0),
+              log_event("queued", 1.16, line=5, msg_type="DATA", seq=0, attempt=3),
+              sent(1.20, 0, attempt=2, line=6)]
+    assert run(rows, events)[2].status == STATUS_PASS

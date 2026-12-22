@@ -122,7 +122,14 @@ LOG_FIELD_SEQ = "seq"
 LOG_FIELD_ACK = "ack"
 LOG_FIELD_ATTEMPT = "attempt"
 LOG_FIELD_REASON = "reason"
+# Logged by the client with every DATA transmission (Assignment 3 client.py, _transmit):
+# the segments in flight, counted AFTER this segment was added, and the window allowed
+# at that moment, min(window_size, rwnd, congestion window).
+LOG_FIELD_IN_FLIGHT = "in_flight"
+LOG_FIELD_ALLOWED_WINDOW = "allowed_window"
 # Every transmitted packet is logged as "<TYPE>_SENT", e.g. "DATA_SENT", "DATA-ACK_SENT".
+# Control packets also copy the packet's "type" field; DATA_SENT does not, so the type is
+# read from the event name.
 LOG_SENT_SUFFIX = "_SENT"
 
 # Marks shown in the message table (Section 14 of Assignment 3). The UI filters by them.

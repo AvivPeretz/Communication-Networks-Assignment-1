@@ -25,7 +25,7 @@ import config
 import transport_flow
 from transport_flow import FlowReconstruction
 from transport_model import (
-    KIND_DROPPED, KIND_SENT, KIND_TIMEOUT, SIDE_CLIENT, STATUS_FAIL, STATUS_PASS, STATUS_WARNING,
+    KIND_DROPPED, KIND_QUEUED, KIND_SENT, KIND_TIMEOUT, SIDE_CLIENT, STATUS_FAIL, STATUS_PASS, STATUS_WARNING,
     CheckResult, Evidence, LogEvent, ProtocolPacket,
 )
 
@@ -358,11 +358,14 @@ def _check_window_in_log(flow: FlowReconstruction) -> tuple[list[Evidence], int]
        never violations.
     2. The allowed window changes during the run, so each event is compared with the
        window logged at that same moment, not with a fixed number.
+    3. One event per transmission: DATA_SENT or DROPPED. Both carry the values recorded
+       when the segment was queued, which is when the client checked the window; the
+       DATA_QUEUED event repeats them and is skipped so nothing is counted twice.
     """
     failures: list[Evidence] = []
     tested = 0
-    for event in _client_events(flow):
-        if event.msg_type != config.PROTOCOL_TYPE_DATA or event.attempt != 1:
+    for event in _data_transmissions(flow):
+        if event.attempt != 1:
             continue
         if event.in_flight is None or event.allowed_window is None:
             continue
@@ -420,11 +423,15 @@ def _is_fast_retransmit(event: LogEvent) -> bool:
 def _answers_timeout(timeout: LogEvent, event: LogEvent) -> bool:
     """True when `event` is the retransmission that the timeout requires.
 
-    It must be a client transmission (sent or DROPPED: a retransmission the emulation
-    then dropped still counts as performed) of the same packet: the same type, the same
-    sequence number for DATA, with attempt > 1, and not a fast retransmit.
+    It must be a client transmission of the same packet: the same type, the same
+    sequence number for DATA, with attempt > 1, and not a fast retransmit. The
+    transmission counts from the moment it enters the emulated network:
+    * DATA_QUEUED: it is in the delayed send queue (with a timeout shorter than the
+      emulated delay, the next timeout can fire before it reaches the socket);
+    * DROPPED: the emulation dropped it, but the client did retransmit;
+    * "<TYPE>_SENT": it reached the socket (and the capture).
     """
-    if event.kind not in (KIND_SENT, KIND_DROPPED) or event.msg_type != timeout.msg_type:
+    if event.kind not in (KIND_QUEUED, KIND_SENT, KIND_DROPPED) or event.msg_type != timeout.msg_type:
         return False
     if timeout.msg_type == config.PROTOCOL_TYPE_DATA and event.seq != timeout.seq:
         return False

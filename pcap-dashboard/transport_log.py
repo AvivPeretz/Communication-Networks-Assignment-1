@@ -24,14 +24,36 @@ from typing import Any
 import config
 from transport_model import (
     KIND_CONFIG, KIND_DROPPED, KIND_OTHER, KIND_QUEUED, KIND_RECEIVED, KIND_RETRANSMIT, KIND_SENT,
-    KIND_TIMEOUT, KIND_WINDOW, SIDE_CLIENT, SIDE_SERVER, LogEvent,
+    KIND_TIMEOUT, SIDE_CLIENT, SIDE_SERVER, LogEvent,
 )
 
-# Event names of the Assignment 3 logs that have a fixed meaning for the dashboard.
-# "<TYPE>_SENT" events are recognised by their suffix instead (see classify_event).
+# Event names of the Assignment 3 logs that have a fixed meaning for the dashboard
+# (Assignment 3 client.py and server.py). "<TYPE>_SENT" events are recognised by their
+# name instead (see sent_packet_type).
 EVENT_KINDS: dict[str, str] = {
     "CLIENT_START": KIND_CONFIG,
     "SERVER_START": KIND_CONFIG,
+    "DATA_QUEUED": KIND_QUEUED,        # entered the emulated delay queue (not on the wire yet)
+    "DROPPED": KIND_DROPPED,           # the loss emulation dropped it before sendto
+    "TIMEOUT": KIND_TIMEOUT,           # data timer of the oldest unacknowledged segment
+    "HANDSHAKE_TIMEOUT": KIND_TIMEOUT, # no SYN-ACK within one timeout
+    "CLOSE_TIMEOUT": KIND_TIMEOUT,     # no FIN-ACK within one timeout
+    "RETRANSMIT": KIND_RETRANSMIT,     # the decision to retransmit, with its reason
+    "ACK_RECEIVED": KIND_RECEIVED,     # client: a DATA-ACK arrived (new, duplicate, old)
+    "DATA_RECEIVED": KIND_RECEIVED,    # server: a DATA arrived
+}
+
+# The packet type an event is about, for events that do not carry a "type" field.
+# For a timeout it is the packet that must be retransmitted: the data timer resends the
+# DATA, the handshake timer resends the SYN, the closing timer resends the FIN.
+EVENT_PACKET_TYPES: dict[str, str] = {
+    "DATA_QUEUED": config.PROTOCOL_TYPE_DATA,
+    "DROPPED": config.PROTOCOL_TYPE_DATA,
+    "RETRANSMIT": config.PROTOCOL_TYPE_DATA,
+    "TIMEOUT": config.PROTOCOL_TYPE_DATA,
+    "HANDSHAKE_TIMEOUT": config.PROTOCOL_TYPE_SYN,
+    "CLOSE_TIMEOUT": config.PROTOCOL_TYPE_FIN,
+    "DATA_RECEIVED": config.PROTOCOL_TYPE_DATA,
 }
 
 
@@ -66,19 +88,32 @@ def _optional_int(record: dict[str, Any], name: str) -> int | None:
     return None if value == config.PROTOCOL_NO_NUMBER else value
 
 
+def sent_packet_type(event_name: str) -> str | None:
+    """The packet type of a "<TYPE>_SENT" event name, or None for any other name.
+
+    Examples: "DATA_SENT" -> "DATA", "DATA-ACK_SENT" -> "DATA-ACK",
+    "HANDSHAKE_SYN_SENT" -> None ("HANDSHAKE_SYN" is not a packet type: it is a progress
+    message; the SYN itself is logged as "SYN_SENT").
+
+    Syntax: str.removesuffix() returns the text without the given ending (Python 3.9+).
+    """
+    if not event_name.endswith(config.LOG_SENT_SUFFIX):
+        return None
+    packet_type = event_name.removesuffix(config.LOG_SENT_SUFFIX)
+    return packet_type if packet_type in config.PROTOCOL_EXTRA_FIELDS else None
+
+
 def classify_event(record: dict[str, Any]) -> str:
     """Return the kind of one log record (one of the KIND_* constants).
 
     How it works:
-    1. "<TYPE>_SENT" with a "type" field equal to <TYPE> is a transmitted packet, the
-       only kind that matches a frame. (HANDSHAKE_SYN_SENT has no "type" field, so it is
-       a progress message, not a transmission; the SYN itself is logged as SYN_SENT.)
+    1. "<TYPE>_SENT", where <TYPE> is one of the seven packet types, is a transmitted
+       packet: the only kind that matches a frame.
     2. Otherwise the name is looked up in EVENT_KINDS; unknown names are KIND_OTHER, so
        they are kept and shown but never used by the checks.
     """
     event_name = record[config.LOG_FIELD_EVENT]
-    packet_type = record.get(config.LOG_FIELD_TYPE)
-    if isinstance(packet_type, str) and event_name == f"{packet_type}{config.LOG_SENT_SUFFIX}":
+    if sent_packet_type(event_name) is not None:
         return KIND_SENT
     return EVENT_KINDS.get(event_name, KIND_OTHER)
 
@@ -87,11 +122,18 @@ def _to_event(record: dict[str, Any], file_name: str, line_number: int) -> LogEv
     """Build one LogEvent from a parsed log line.
 
     How it works:
-    1. The side comes from "role", the time from "ts".
+    1. The side comes from "role", the time from "ts". The packet type comes from the
+       "type" field, or from the event name: "DATA_SENT" has no "type" field, and
+       DROPPED, DATA_QUEUED, RETRANSMIT and the timeouts imply theirs (EVENT_PACKET_TYPES).
     2. The packet numbers follow the same rule as the decoder: -1 means "none", except
        the ACK of a DATA-ACK, where -1 is a real value ("segment 0 not yet received").
     """
+    # The packet type: the "type" field when present, else from a "<TYPE>_SENT" name,
+    # else the type implied by the event name (e.g. DROPPED is always about a DATA).
+    event_name = record[config.LOG_FIELD_EVENT]
     packet_type = record.get(config.LOG_FIELD_TYPE)
+    if not isinstance(packet_type, str):
+        packet_type = sent_packet_type(event_name) or EVENT_PACKET_TYPES.get(event_name)
     ack = _optional_int(record, config.LOG_FIELD_ACK)
     if packet_type == config.PROTOCOL_TYPE_DATA_ACK and record.get(config.LOG_FIELD_ACK) == config.PROTOCOL_NO_NUMBER:
         ack = config.PROTOCOL_NO_NUMBER
@@ -102,10 +144,12 @@ def _to_event(record: dict[str, Any], file_name: str, line_number: int) -> LogEv
         side=record[config.LOG_FIELD_ROLE],
         time_epoch=float(record[config.LOG_FIELD_TIME]),
         event=record[config.LOG_FIELD_EVENT],
-        msg_type=packet_type if isinstance(packet_type, str) else None,
+        msg_type=packet_type,
         seq=_optional_int(record, config.LOG_FIELD_SEQ),
         ack=ack,
         attempt=_optional_int(record, config.LOG_FIELD_ATTEMPT),
+        in_flight=_optional_int(record, config.LOG_FIELD_IN_FLIGHT),
+        allowed_window=_optional_int(record, config.LOG_FIELD_ALLOWED_WINDOW),
         reason=str(reason) if reason is not None else None,
         kind=classify_event(record),
         fields=record,

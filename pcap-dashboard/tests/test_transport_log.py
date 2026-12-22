@@ -20,7 +20,8 @@ def test_sent_events_and_numbers_follow_the_protocol_rules() -> None:
         line(ts=1.1, role="client", event="HANDSHAKE_SYN_SENT", attempt=1),
         line(ts=1.1, role="client", event="SYN_SENT", attempt=1, type="SYN", seq=-1, ack=-1, size=0),
         line(ts=1.2, role="server", event="DATA-ACK_SENT", type="DATA-ACK", seq=-1, ack=-1, size=0),
-        line(ts=1.3, role="client", event="DATA_SENT", attempt=2, type="DATA", seq=4, ack=-1, size=20),
+        line(ts=1.3, role="client", event="DATA_SENT", seq=4, attempt=2, size=20, reason="timeout",
+             in_flight=3, allowed_window=4),
     ])
     events, problems = transport_log.parse_log_text(text, "run.jsonl")
     assert problems == []
@@ -28,7 +29,9 @@ def test_sent_events_and_numbers_follow_the_protocol_rules() -> None:
     syn, data_ack, data = events[2], events[3], events[4]
     assert (syn.msg_type, syn.seq, syn.ack, syn.attempt) == ("SYN", None, None, 1)
     assert (data_ack.side, data_ack.ack) == ("server", -1)  # -1 is a real ACK value
-    assert (data.seq, data.attempt, data.line_number) == (4, 2, 5)
+    # DATA_SENT has no "type" field: the type comes from the event name.
+    assert (data.msg_type, data.seq, data.attempt, data.line_number) == ("DATA", 4, 2, 5)
+    assert (data.in_flight, data.allowed_window, data.reason) == (3, 4, "timeout")
     assert data.reference == "run.jsonl line 5 (DATA_SENT)"
 
 
