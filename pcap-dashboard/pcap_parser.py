@@ -6,7 +6,8 @@ are identical to what the user saw in Wireshark when answering Parts A and B.
 
 Three read-only passes are made over the file (Section 5 of the specification):
   1. every packet, as tab-separated fields  -> ParsedCapture.packets
-     (V2 adds the TCP flags and payload columns used for flow analysis)
+     (V2 adds the TCP flags and payload columns used for flow analysis,
+      V3 adds the UDP payload columns used by the transport protocol tab)
   2. HTTP messages, as JSON (two-pass)      -> ParsedCapture.http_packets
   3. TLS records and handshakes, as JSON    -> ParsedCapture.tls_packets
 """
@@ -424,6 +425,9 @@ def _build_packets_frame(raw: pd.DataFrame) -> pd.DataFrame:
     2. Addresses: IPv4, else IPv6, else MAC. Ports: TCP, else UDP.
     3. V2 columns: tcp_flags (hex text -> number), tcp_payload_len (missing -> 0) and
        tcp_payload (hex text -> raw bytes, our JSON messages).
+       V3 columns: udp_payload_len (udp.length minus the 8-byte UDP header; .clip(lower=0)
+       keeps it from going negative, fillna(0) gives non-UDP frames 0) and udp_payload
+       (hex text -> raw bytes, one Assignment 3 protocol packet).
     4. protocol: Wireshark's Protocol column, or, if that is empty, a name worked out from
        frame.protocols.
     """
@@ -448,6 +452,12 @@ def _build_packets_frame(raw: pd.DataFrame) -> pd.DataFrame:
         "tcp_flags": _hex_to_nullable_int(raw["tcp.flags"]),
         "tcp_payload_len": _to_nullable_int(raw["tcp.len"]).fillna(0),
         "tcp_payload": raw["tcp.payload"].map(_hex_to_bytes),
+        # V3 columns for the transport protocol tab (<NA> / 0 / b"" for non-UDP frames):
+        # udp_payload_len is the number of application bytes in the datagram, worked out
+        # from the UDP header (udp.length minus the 8-byte UDP header), and udp_payload
+        # holds those bytes (for the Assignment 3 protocol, one protocol packet).
+        "udp_payload_len": (_to_nullable_int(raw["udp.length"]) - config.UDP_HEADER_BYTES).clip(lower=0).fillna(0),
+        "udp_payload": raw["udp.payload"].map(_hex_to_bytes),
     })
     column_protocol = raw["_ws.col.protocol"]
     derived_protocol = raw["frame.protocols"].map(_protocol_from_frame_protocols)

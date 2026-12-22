@@ -43,6 +43,10 @@ PACKET_FIELDS: list[str] = [
     # (FIN / RST); tcp.len and tcp.payload give the application data that the
     # segment carries, without the link, IP and TCP headers.
     "tcp.flags", "tcp.len", "tcp.payload",
+    # V3 (transport protocol): the Assignment 3 protocol runs over UDP, so the UDP
+    # payload carries its packets. udp.length is the UDP header (8 bytes) plus the
+    # payload, as declared in the header.
+    "udp.length", "udp.payload",
 ]
 
 # --- V2: TCP flag bits (values of the `tcp.flags` field) -------------------------------
@@ -68,6 +72,92 @@ DIRECTION_SERVER_TO_CLIENT = -1
 # with PADDING_VALUE so every flow gives vectors of the same length.
 FEATURE_WINDOW_PACKETS = 30
 PADDING_VALUE = 0
+
+# --- V3: transport protocol (Assignment 3, Part 2) ---------------------------------------
+
+# Size of the UDP header. udp.length counts the header too, so the payload is
+# udp.length - 8 bytes.
+UDP_HEADER_BYTES = 8
+
+# Packet format of the Assignment 3 protocol, from its protocol.md (section 1) and
+# rdt/packet.py: every packet is one JSON object in one UDP datagram.
+PROTOCOL_TYPE_SYN = "SYN"            # client -> server, handshake step 1
+PROTOCOL_TYPE_SYN_ACK = "SYN-ACK"    # server -> client, handshake step 2
+PROTOCOL_TYPE_ACK = "ACK"            # client -> server, handshake step 3 (not a data ACK)
+PROTOCOL_TYPE_DATA = "DATA"          # client -> server, one segment of the file
+PROTOCOL_TYPE_DATA_ACK = "DATA-ACK"  # server -> client, cumulative acknowledgement of DATA
+PROTOCOL_TYPE_FIN = "FIN"            # client -> server, end of transfer
+PROTOCOL_TYPE_FIN_ACK = "FIN-ACK"    # server -> client, file saved
+
+# The fields every packet carries, and the extra fields of each type (protocol.md 1.1, 1.2).
+PROTOCOL_COMMON_FIELDS: tuple[str, ...] = ("type", "seq", "ack", "size", "payload")
+PROTOCOL_EXTRA_FIELDS: dict[str, frozenset[str]] = {
+    PROTOCOL_TYPE_SYN: frozenset({"window", "timeout", "file_name"}),
+    PROTOCOL_TYPE_SYN_ACK: frozenset({"max_msg_size", "limit_from_seq", "rwnd", "dynamic"}),
+    PROTOCOL_TYPE_ACK: frozenset(),
+    PROTOCOL_TYPE_DATA: frozenset(),
+    PROTOCOL_TYPE_DATA_ACK: frozenset({"max_msg_size", "limit_from_seq", "rwnd"}),
+    PROTOCOL_TYPE_FIN: frozenset({"total_segments", "total_bytes", "sha256"}),
+    PROTOCOL_TYPE_FIN_ACK: frozenset({"ok", "received_bytes"}),
+}
+
+# Types only the client sends. Used to find the client when the capture misses the SYN.
+PROTOCOL_CLIENT_TYPES: frozenset[str] = frozenset({
+    PROTOCOL_TYPE_SYN, PROTOCOL_TYPE_ACK, PROTOCOL_TYPE_DATA, PROTOCOL_TYPE_FIN,
+})
+
+# "No number": the value of seq / ack when a type has none, and the ACK value before
+# segment 0 has arrived (protocol.md, D-03). Segments are numbered from 0.
+PROTOCOL_NO_NUMBER = -1
+PROTOCOL_FIRST_SEQ = 0
+
+# Log format of the Assignment 3 programs (its protocol.md, section 4, and rdt/logger.py):
+# JSON Lines, every line starts with "ts" (epoch seconds), "role" and "event".
+LOG_FIELD_TIME = "ts"
+LOG_FIELD_ROLE = "role"
+LOG_FIELD_EVENT = "event"
+# Packet fields that "<TYPE>_SENT" events copy from the packet header (rdt/packet.describe).
+LOG_FIELD_TYPE = "type"
+LOG_FIELD_SEQ = "seq"
+LOG_FIELD_ACK = "ack"
+LOG_FIELD_ATTEMPT = "attempt"
+LOG_FIELD_REASON = "reason"
+# Words in a logged retransmission reason that mean "fast retransmit after three
+# duplicate ACKs" (the client logs reason "fast_retransmit"). Such a retransmission does
+# not answer a timeout (transport_checks.py, check C).
+LOG_FAST_RETRANSMIT_REASON_WORDS: tuple[str, ...] = ("fast", "dup")
+# The client event that ends its run when it gives up (a retry limit was reached).
+LOG_EVENT_TRANSFER_FAILED = "TRANSFER_FAILED"
+# Logged by the client with every DATA transmission (Assignment 3 client.py, _transmit):
+# the segments in flight, counted AFTER this segment was added, and the window allowed
+# at that moment, min(window_size, rwnd, congestion window).
+LOG_FIELD_IN_FLIGHT = "in_flight"
+LOG_FIELD_ALLOWED_WINDOW = "allowed_window"
+# Every transmitted packet is logged as "<TYPE>_SENT", e.g. "DATA_SENT", "DATA-ACK_SENT".
+# Control packets also copy the packet's "type" field; DATA_SENT does not, so the type is
+# read from the event name.
+LOG_SENT_SUFFIX = "_SENT"
+
+# Marks shown in the message table (Section 14 of Assignment 3). The UI filters by them.
+MARK_RETRANSMISSION = "retransmission"        # the client sent this sequence number again
+MARK_DUPLICATE = "duplicate message"          # the server received a number it already had
+MARK_DUPLICATE_ACK = "duplicate ACK"          # repeats the current highest ACK number
+MARK_OLD_ACK = "old ACK"                      # lower than the highest ACK number already sent
+MARK_GAP_OPENED = "gap opened"                # arrived while earlier numbers were missing
+MARK_GAP_CLOSED = "gap closed"                # delivered the last missing number of a gap
+MARK_DROPPED = "dropped by emulation"         # log only: never sent, so no frame
+MARK_TIMEOUT = "timeout"                      # log only: the retransmission timer expired
+MARK_NOT_CAPTURED = "sent in log, not in capture"
+MARK_NO_LOG_EVENT = "no sent event in log"
+MARK_UNDECODABLE = "undecodable"
+
+# A log "sent" event and its frame are written within microseconds of each other on
+# the same machine. A link whose times differ by more than this is reported as
+# "time does not confirm the match".
+LOG_MATCH_TOLERANCE_S = 0.5
+# Log events more than this far outside a connection's first and last frame are not
+# considered part of that connection (a log from another run, or another connection).
+LOG_CONNECTION_MARGIN_S = 30.0
 
 HTTP_FIELDS: list[str] = [
     "frame.number", "frame.time_epoch", "frame.time_relative",
