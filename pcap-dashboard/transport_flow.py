@@ -56,6 +56,7 @@ class FlowReconstruction:
         gaps: the holes in the received sequence, in the order they opened.
         link: how the log lines up with the capture (empty when no log is loaded).
         log_events: the log events used for this connection (empty without a log).
+        links: frame number -> the log "sent" event linked to that frame.
     """
 
     connection: Connection
@@ -63,6 +64,18 @@ class FlowReconstruction:
     gaps: list[Gap]
     link: LinkReport
     log_events: list[LogEvent] = field(default_factory=list)
+    links: dict[int, LogEvent] = field(default_factory=dict)
+
+    def frame_of(self, event: LogEvent) -> int | None:
+        """The frame linked to a log event, or None (a DROPPED event never has one).
+
+        How it works: search the links for this exact event. `is` compares identity:
+        the very same LogEvent object, not just an equal one.
+        """
+        for frame_number, linked in self.links.items():
+            if linked is event:
+                return frame_number
+        return None
 
 
 # --- Small helpers ------------------------------------------------------------------------
@@ -422,4 +435,5 @@ def build_flow(connection: Connection, log_events: list[LogEvent] | None = None)
     for row in rows:
         if row.frame_number in unmatched_frame_numbers:
             row.marks.append(config.MARK_NO_LOG_EVENT)
-    return FlowReconstruction(connection=connection, rows=rows, gaps=gaps, link=link, log_events=events)
+    return FlowReconstruction(connection=connection, rows=rows, gaps=gaps, link=link,
+                              log_events=events, links=links)
