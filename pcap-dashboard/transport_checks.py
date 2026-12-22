@@ -78,6 +78,24 @@ def _data_transmissions(flow: FlowReconstruction) -> list[LogEvent]:
             if event.kind in (KIND_SENT, KIND_DROPPED) and event.msg_type == config.PROTOCOL_TYPE_DATA]
 
 
+def _transmission_decisions(flow: FlowReconstruction) -> list[LogEvent]:
+    """Every DATA transmission at the moment the client DECIDED it: one event each, in that order.
+
+    How it works:
+    1. The Assignment 3 client logs DATA_QUEUED (into the emulated delay queue) or
+       DROPPED (by the loss emulation) at the moment it hands a segment to the network.
+       DATA_SENT comes later, when the delay is over. So a segment dropped at once can be
+       logged BEFORE an earlier segment's DATA_SENT, although it was decided after it.
+    2. The order of new segments is the order of these decisions, so it is read from
+       DATA_QUEUED + DROPPED.
+    3. A log without any "queued" event (no delay queue) falls back to "sent" + DROPPED.
+    """
+    events = [event for event in _client_events(flow) if event.msg_type == config.PROTOCOL_TYPE_DATA]
+    if any(event.kind == KIND_QUEUED for event in events):
+        return [event for event in events if event.kind in (KIND_QUEUED, KIND_DROPPED)]
+    return [event for event in events if event.kind in (KIND_SENT, KIND_DROPPED)]
+
+
 def _client_fin(flow: FlowReconstruction) -> ProtocolPacket | None:
     """The last FIN frame of the client, or None. Its seq is the total number of segments."""
     fins = [packet for packet in flow.connection.packets if packet.msg_type == config.PROTOCOL_TYPE_FIN]
@@ -97,8 +115,9 @@ def _check_new_segment_order(flow: FlowReconstruction, first_seq: int) -> list[E
     """With the client log: every NEW segment (attempt 1) must be the previous one + 1.
 
     How it works:
-    1. Take the client's first transmissions (attempt == 1), sent or dropped, in time
-       order. Retransmissions (attempt > 1) are never errors and are skipped.
+    1. Take the client's first transmissions (attempt == 1) in the order it decided them
+       (_transmission_decisions: queued or dropped). Retransmissions (attempt > 1) are
+       never errors and are skipped.
     2. The first must be first_seq, each next one the previous + 1.
     3. A jump or a step back is a failure, with the event, the expected and the actual
        number. After a failure the count continues from the actual number, so one
@@ -106,7 +125,7 @@ def _check_new_segment_order(flow: FlowReconstruction, first_seq: int) -> list[E
     """
     failures: list[Evidence] = []
     expected = first_seq
-    for event in _data_transmissions(flow):
+    for event in _transmission_decisions(flow):
         if event.attempt != 1 or event.seq is None:
             continue
         if event.seq != expected:
@@ -275,6 +294,9 @@ def check_sequence_numbers(flow: FlowReconstruction) -> CheckResult:
     if not ack_failures and not ack_warnings:
         parts.append(f"The last DATA-ACK covers segment {last_segment}.")
     parts.append(f"{retransmissions} retransmission(s), which are not errors.")
+    if not has_client_log:
+        parts.append("(Without the log, a retransmission whose first attempt was dropped appears only once "
+                     "in the capture and cannot be recognised.)")
     if starts_late:
         parts.append(f"The capture starts after the SYN, so numbers before {first_seq} were not verified.")
     status = _status(failures, warnings, unverified=starts_late)

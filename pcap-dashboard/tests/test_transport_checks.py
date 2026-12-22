@@ -195,3 +195,18 @@ def test_queued_retransmission_answers_a_timeout_before_it_reaches_the_socket() 
               log_event("queued", 1.16, line=5, msg_type="DATA", seq=0, attempt=3),
               sent(1.20, 0, attempt=2, line=6)]
     assert run(rows, events)[2].status == STATUS_PASS
+
+
+def test_order_of_new_segments_uses_decision_time_not_send_time() -> None:
+    # Real pattern from the controlled-loss run: segment 1 is queued (sent 50 ms later),
+    # segment 2 is dropped at once. By log time DROPPED 2 comes before DATA_SENT 1, but
+    # the client decided 1 first: the order is 0, 1, 2 and must PASS.
+    rows = HANDSHAKE + [data(1.15, 0), data(1.16, 1), data(1.70, 2), data_ack(1.71, 2)] + closing(1.8, 3)
+    events = [log_event("queued", 1.10, line=1, msg_type="DATA", seq=0, attempt=1),
+              log_event("queued", 1.11, line=2, msg_type="DATA", seq=1, attempt=1),
+              log_event(KIND_DROPPED, 1.12, line=3, msg_type="DATA", seq=2, attempt=1),
+              sent(1.15, 0, line=4), sent(1.16, 1, line=5),
+              log_event("queued", 1.65, line=6, msg_type="DATA", seq=2, attempt=2),
+              sent(1.70, 2, attempt=2, line=7)]
+    result = run(rows, events)[0]
+    assert result.status == STATUS_PASS, [item.detail for item in result.evidence]
