@@ -1,8 +1,9 @@
 """Streamlit entry point for the PCAP Dashboard (UI only, no parsing logic).
 
 This module only arranges widgets. Parsing lives in pcap_parser.py, every number
-comes from analysis.py (V2 flow numbers: flows.py and features.py), and the AI lives
-in ai_assistant.py.
+comes from analysis.py (V2 flow numbers: flows.py and features.py; V3 transport
+protocol: transport_decoder.py, transport_log.py, transport_flow.py and
+transport_checks.py), and the AI lives in ai_assistant.py.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import json
 import logging
 import os
 import tempfile
+from datetime import datetime
 
 import pandas as pd
 import plotly.express as px
@@ -25,7 +27,12 @@ import features
 import flows
 import pcap_parser
 import report
+import transport_checks
+import transport_decoder
+import transport_flow
+import transport_log
 from pcap_parser import CaptureParseError, ParsedCapture
+from transport_model import CheckResult, Connection, Evidence, LogEvent, MessageRow
 from streamlit.runtime.uploaded_file_manager import UploadedFile
 
 logger = logging.getLogger("pcap_dashboard")
@@ -635,6 +642,286 @@ def render_flows_tab(capture: ParsedCapture, sha256: str) -> None:
     render_flow_details(capture, shown.iloc[selected_rows[0]])
 
 
+# --- Transport protocol tab (V3, Assignment 3 Part 2) ----------------------------------------
+
+LOG_FILE_TYPES = ["jsonl", "log", "json", "txt"]
+
+TRANSPORT_INTRO_TEXT = (
+    "Rebuilds the message flow of the Assignment 3 reliable protocol (JSON packets over UDP) "
+    "from the capture, and checks automatically whether the run followed the specification. "
+    "Protocol connections are found by decoding the packets, not by port number. "
+    "Optionally upload the client and server logs: they add what never reaches the network "
+    "(packets DROPPED by the loss emulation, timeouts, attempt numbers, the allowed window)."
+)
+
+# The message-table columns that come from the log are labelled "(log)" (Section 7, rule 8).
+MESSAGE_TABLE_HELP = (
+    "Source: PCAP = the frame only; Log = a log event without a frame (DROPPED, timeout, "
+    "sent but not captured); PCAP + Log = a frame linked to the log's \"sent\" event. "
+    "Columns marked (log) come from the log: the packets carry no attempt number."
+)
+
+
+def format_epoch(time_epoch: float | None) -> str:
+    """Format epoch seconds as local "YYYY-MM-DD HH:MM:SS.ffffff", like the other tabs.
+
+    How it works: datetime.fromtimestamp() turns epoch seconds into this computer's local
+    time, then strftime() writes it in the dashboard's usual format. None becomes "".
+    """
+    if time_epoch is None:
+        return ""
+    return datetime.fromtimestamp(time_epoch).strftime(config.TIMESTAMP_DISPLAY_FORMAT)
+
+
+def logs_fingerprint(log_files: list[UploadedFile]) -> str:
+    """One SHA-256 over every uploaded log (names and contents), used as a cache key.
+
+    Why: the cached results must change when a log is added, removed or replaced, not
+    only when the capture changes.
+    """
+    digest = hashlib.sha256()
+    for log_file in log_files:
+        digest.update(log_file.name.encode("utf-8"))
+        digest.update(hashlib.sha256(log_file.getvalue()).digest())
+    return digest.hexdigest()
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def load_protocol_connections(sha256: str, _capture: ParsedCapture) -> list[Connection]:
+    """Decode the capture's protocol connections once per file (the cache key is its SHA-256)."""
+    return transport_decoder.find_connections(_capture.packets)
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def load_log_reading(logs_key: str, _log_files: list[tuple[str, bytes]]) -> transport_log.LogReading:
+    """Read the uploaded logs once per set of files (the key is logs_fingerprint())."""
+    return transport_log.read_logs(_log_files)
+
+
+@st.cache_data(show_spinner=False, max_entries=16)
+def load_flow_and_checks(
+    sha256: str, logs_key: str, connection_id: str,
+    _connection: Connection, _log_events: list[LogEvent],
+) -> tuple[transport_flow.FlowReconstruction, list[CheckResult]]:
+    """Rebuild one connection's flow and run the checks, once per capture + logs + connection.
+
+    The cache key holds the capture's SHA-256 AND the logs' fingerprint, so a new log
+    never shows results computed without it.
+    """
+    flow = transport_flow.build_flow(_connection, _log_events)
+    return flow, transport_checks.run_all_checks(flow)
+
+
+def build_evidence_display(evidence: list[Evidence]) -> pd.DataFrame:
+    """The evidence of one check as a table: frame, time, log event, what, expected, actual."""
+    return pd.DataFrame({
+        "Frame": [item.frame_number for item in evidence],
+        "Time": [format_epoch(item.time_epoch) for item in evidence],
+        "Log event": [item.log_reference or "" for item in evidence],
+        "What": [item.detail for item in evidence],
+        "Expected": [item.expected for item in evidence],
+        "Actual": [item.actual for item in evidence],
+    })
+
+
+def build_message_display(rows: list[MessageRow], start_time: float) -> pd.DataFrame:
+    """The message table for display: one row per frame or log-only event, in time order.
+
+    How it works: copy each MessageRow into readable columns. "t (s)" is the time since
+    the connection's first frame. Marks are joined with "; ". Columns that come from the
+    log are labelled "(log)".
+    """
+    return pd.DataFrame({
+        "Time": [format_epoch(row.time_epoch) for row in rows],
+        "t (s)": [row.time_epoch - start_time for row in rows],
+        "Frame": pd.array([row.frame_number for row in rows], dtype="Int64"),
+        "Direction": [row.direction for row in rows],
+        "Type": [row.msg_type for row in rows],
+        "Seq": pd.array([row.seq for row in rows], dtype="Int64"),
+        "ACK": pd.array([row.ack for row in rows], dtype="Int64"),
+        "Attempt (log)": pd.array([row.attempt for row in rows], dtype="Int64"),
+        "Payload (bytes)": pd.array([row.payload_size for row in rows], dtype="Int64"),
+        "Frame length": pd.array([row.frame_length for row in rows], dtype="Int64"),
+        "Marks": ["; ".join(row.marks) for row in rows],
+        "Source": [row.source for row in rows],
+        "Log event": [row.log_reference or "" for row in rows],
+        "Note": [row.note for row in rows],
+    })
+
+
+def mark_name(mark: str) -> str:
+    """The mark without its details: "gap opened (missing 3, 4)" -> "gap opened" (for the filter)."""
+    return mark.split(" (", 1)[0]
+
+
+def render_check(result: CheckResult) -> None:
+    """One check: its status written as text (never color alone), the question, the
+    explanation, and its evidence table.
+    """
+    st.markdown(f"**{result.status}** · {result.title}")
+    st.markdown(result.explanation)
+    if result.evidence:
+        st.dataframe(
+            build_evidence_display(result.evidence), hide_index=True, width="stretch",
+            column_config={"Frame": st.column_config.NumberColumn(format="%d", width="small")},
+        )
+
+
+def render_log_status(reading: transport_log.LogReading | None, flow: transport_flow.FlowReconstruction) -> None:
+    """What the logs contributed: files read, bad lines, and how they line up with the capture.
+
+    Every problem is listed: malformed lines, "sent" events with no frame, frames with no
+    "sent" event, links whose times disagree, and a log from a different run.
+    """
+    if reading is None:
+        st.caption("No log loaded: the table and checks use the capture only.")
+        return
+    link = flow.link
+    used_sides = ", ".join(link.sides_loaded) if link.sides_loaded else "none"
+    st.caption(
+        f"Logs read: {', '.join(reading.files)} · {len(reading.events)} events · sides used for this connection: "
+        f"{used_sides} · {link.matched} \"sent\" events linked to frames."
+    )
+    for note in link.notes:
+        show_notice(f"**Note:** {note}")
+    if reading.problems:
+        with st.expander(f"Lines that could not be read ({len(reading.problems)})"):
+            st.markdown("\n".join(f"- {problem}" for problem in reading.problems))
+    if link.unmatched_events:
+        with st.expander(f"\"Sent\" events with no frame in the capture ({len(link.unmatched_events)})"):
+            st.dataframe(pd.DataFrame({
+                "Time": [format_epoch(event.time_epoch) for event in link.unmatched_events],
+                "Log event": [event.reference for event in link.unmatched_events],
+                "Type": [event.msg_type for event in link.unmatched_events],
+                "Seq": pd.array([event.seq for event in link.unmatched_events], dtype="Int64"),
+                "ACK": pd.array([event.ack for event in link.unmatched_events], dtype="Int64"),
+            }), hide_index=True, width="stretch")
+    if link.unmatched_frames:
+        with st.expander(f"Frames with no \"sent\" event in the log ({len(link.unmatched_frames)})"):
+            st.dataframe(pd.DataFrame({
+                "Frame": [packet.frame_number for packet in link.unmatched_frames],
+                "Time": [format_epoch(packet.time_epoch) for packet in link.unmatched_frames],
+                "Type": [packet.msg_type for packet in link.unmatched_frames],
+                "Seq": pd.array([packet.seq for packet in link.unmatched_frames], dtype="Int64"),
+                "ACK": pd.array([packet.ack for packet in link.unmatched_frames], dtype="Int64"),
+            }), hide_index=True, width="stretch")
+    if link.time_mismatches:
+        with st.expander(f"Links whose times disagree by more than {config.LOG_MATCH_TOLERANCE_S} s "
+                         f"({len(link.time_mismatches)})"):
+            st.dataframe(pd.DataFrame({
+                "Frame": [frame for frame, _, _ in link.time_mismatches],
+                "Log event": [event.reference for _, event, _ in link.time_mismatches],
+                "Difference (s)": [seconds for _, _, seconds in link.time_mismatches],
+            }), hide_index=True, width="stretch")
+
+
+def render_message_table(flow: transport_flow.FlowReconstruction, sha256: str, logs_key: str) -> None:
+    """The message table with filters by type and by mark, and the list of gaps.
+
+    How it works: two multiselects list the types and marks present in this connection;
+    an empty selection means "all". The widget keys include the capture and logs, so a
+    new file starts with fresh filters.
+    """
+    rows = flow.rows
+    types = sorted({row.msg_type for row in rows})
+    marks = sorted({mark_name(mark) for row in rows for mark in row.marks})
+    key_suffix = f"{sha256}_{logs_key}_{flow.connection.connection_id}"
+    type_column, mark_column = st.columns(2)
+    chosen_types = type_column.multiselect("Filter by type", types, key=f"transport_types_{key_suffix}",
+                                           placeholder="All types")
+    chosen_marks = mark_column.multiselect("Filter by mark", marks, key=f"transport_marks_{key_suffix}",
+                                           placeholder="All rows (marked or not)")
+    shown = [
+        row for row in rows
+        if (not chosen_types or row.msg_type in chosen_types)
+        and (not chosen_marks or any(mark_name(mark) in chosen_marks for mark in row.marks))
+    ]
+    st.markdown(f"{len(shown)} of {len(rows)} rows shown, in time order.")
+    st.caption(MESSAGE_TABLE_HELP)
+    st.dataframe(
+        build_message_display(shown, flow.connection.start_time), hide_index=True, width="stretch",
+        column_config={
+            "t (s)": st.column_config.NumberColumn(format="%.6f"),
+            "Frame": st.column_config.NumberColumn(format="%d", width="small"),
+            "Seq": st.column_config.NumberColumn(format="%d", width="small"),
+            "ACK": st.column_config.NumberColumn(format="%d", width="small"),
+            "Attempt (log)": st.column_config.NumberColumn(format="%d", width="small"),
+        },
+    )
+    if flow.gaps:
+        with st.expander(f"Gaps in the received sequence ({len(flow.gaps)})"):
+            st.dataframe(pd.DataFrame({
+                "Missing": [", ".join(str(number) for number in gap.missing) for gap in flow.gaps],
+                "Opened by frame": [gap.opened_frame for gap in flow.gaps],
+                "Opened at": [format_epoch(gap.opened_time) for gap in flow.gaps],
+                "Closed by frame": pd.array([gap.closed_frame for gap in flow.gaps], dtype="Int64"),
+                "Closed at": [format_epoch(gap.closed_time) for gap in flow.gaps],
+            }), hide_index=True, width="stretch")
+
+
+def render_transport_tab(capture: ParsedCapture, sha256: str) -> None:
+    """The V3 tab: log upload, connection selector, the three checks, and the message table.
+
+    How it works:
+    1. The optional log upload. Its widget key includes the capture's SHA-256, so loading
+       a new capture clears the old logs and their results.
+    2. Decode the protocol connections (cached). None: say so and stop.
+    3. A selector when the capture holds several connections.
+    4. Rebuild the flow and run the checks (cached by capture, logs and connection).
+    5. Show the connection facts, the log status, the three checks and the table.
+    """
+    st.caption(TRANSPORT_INTRO_TEXT)
+    log_files = st.file_uploader(
+        "Client and server logs (optional, JSON Lines)", type=LOG_FILE_TYPES,
+        accept_multiple_files=True, key=f"transport_logs_{sha256}",
+    )
+    connections = load_protocol_connections(sha256, capture)
+    if not connections:
+        st.markdown("This capture has no Assignment 3 protocol traffic: no UDP payload decodes as a protocol "
+                    "packet (one JSON object with type, seq, ack, size and payload).")
+        return
+
+    reading = None
+    logs_key = "no-logs"
+    if log_files:
+        logs_key = logs_fingerprint(log_files)
+        reading = load_log_reading(logs_key, [(log_file.name, log_file.getvalue()) for log_file in log_files])
+
+    connection = connections[0]
+    if len(connections) > 1:
+        labels = [item.label for item in connections]
+        chosen = st.selectbox(f"Connection ({len(connections)} in this capture)", labels,
+                              key=f"transport_connection_{sha256}")
+        connection = connections[labels.index(chosen)]
+
+    flow, checks = load_flow_and_checks(sha256, logs_key, connection.connection_id, connection,
+                                        reading.events if reading else [])
+    show_key_values([
+        ("Connection", connection.label),
+        ("Client decided by", connection.client_rule),
+        ("Frames", f"{len(connection.packets)} decoded, {len(connection.undecodable)} undecodable"),
+        ("First and last frame", f"{format_epoch(connection.start_time)} to {format_epoch(connection.end_time)}"),
+    ])
+    if not transport_flow.connection_has_syn(connection):
+        show_notice("**Note:** the capture starts in the middle of this connection (no SYN was captured).")
+    if not any(packet.msg_type == config.PROTOCOL_TYPE_FIN_ACK for packet in connection.packets):
+        show_notice("**Note:** the capture has no FIN-ACK: it ends before this connection was closed.")
+    if connection.undecodable:
+        show_notice(f"**Note:** {len(connection.undecodable)} frame(s) of this connection could not be decoded; "
+                    "they are listed in the table with the mark \"undecodable\".")
+    if connection.format_notes:
+        with st.expander(f"Packets that break the documented format ({len(connection.format_notes)})"):
+            st.markdown("\n".join(f"- {note}" for note in connection.format_notes))
+    render_log_status(reading, flow)
+
+    st.subheader("Automatic checks")
+    for result in checks:
+        render_check(result)
+
+    st.subheader("Message flow")
+    render_message_table(flow, sha256, logs_key)
+
+
 # --- HTTP vs HTTPS tab (R35) ------------------------------------------------------------
 
 
@@ -852,13 +1139,13 @@ def render_report_tab(capture: ParsedCapture, sha256: str) -> None:
 
 
 def main() -> None:
-    """Render the sidebar and, once a capture is loaded, the six tabs.
+    """Render the sidebar and, once a capture is loaded, the seven tabs.
 
     How it works:
     1. Page setup and the sidebar with the file uploader.
     2. Stop with a message if tshark is missing or no file is uploaded yet.
     3. Save the upload, clear the chat on a new file, and parse it (cached).
-    4. Create the six tabs and match the HTTP transactions once for all of them.
+    4. Create the seven tabs (V3 adds "Transport protocol" after "Flows") and match the HTTP transactions once for all of them.
     5. Fill each tab. The HTTP vs HTTPS tab is filled before Ask AI so the AI can also use a
        second capture; the tabs still appear in the declared order.
     """
@@ -868,7 +1155,7 @@ def main() -> None:
 
     with st.sidebar:
         st.title("PCAP Dashboard")
-        st.caption("Version 2")
+        st.caption("Version 3")
         uploaded_file = st.file_uploader("Upload capture", type=CAPTURE_FILE_TYPES)
         file_info_area = st.container()
         st.divider()
@@ -903,8 +1190,8 @@ def main() -> None:
     for warning in capture.warnings:
         show_notice(f"**Note:** {warning}")
 
-    overview_tab, transactions_tab, flows_tab, ask_tab, comparison_tab, report_tab = st.tabs(
-        ["Overview", "HTTP transactions", "Flows", "Ask AI", "HTTP vs HTTPS", "Capture report"]
+    overview_tab, transactions_tab, flows_tab, transport_tab, ask_tab, comparison_tab, report_tab = st.tabs(
+        ["Overview", "HTTP transactions", "Flows", "Transport protocol", "Ask AI", "HTTP vs HTTPS", "Capture report"]
     )
     transactions = analysis.match_transactions(capture.http_packets)
     with overview_tab:
@@ -913,6 +1200,8 @@ def main() -> None:
         render_transactions_tab(capture, transactions, file_path, tshark_path, sha256)
     with flows_tab:
         render_flows_tab(capture, sha256)
+    with transport_tab:
+        render_transport_tab(capture, sha256)
     # The comparison tab is filled before the Ask AI tab so the AI can also see the
     # second capture. Tabs are displayed in the order declared above, not this order.
     with comparison_tab:
