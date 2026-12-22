@@ -79,6 +79,38 @@ PADDING_VALUE = 0
 # udp.length - 8 bytes.
 UDP_HEADER_BYTES = 8
 
+# Packet format of the Assignment 3 protocol, from its protocol.md (section 1) and
+# rdt/packet.py: every packet is one JSON object in one UDP datagram.
+PROTOCOL_TYPE_SYN = "SYN"            # client -> server, handshake step 1
+PROTOCOL_TYPE_SYN_ACK = "SYN-ACK"    # server -> client, handshake step 2
+PROTOCOL_TYPE_ACK = "ACK"            # client -> server, handshake step 3 (not a data ACK)
+PROTOCOL_TYPE_DATA = "DATA"          # client -> server, one segment of the file
+PROTOCOL_TYPE_DATA_ACK = "DATA-ACK"  # server -> client, cumulative acknowledgement of DATA
+PROTOCOL_TYPE_FIN = "FIN"            # client -> server, end of transfer
+PROTOCOL_TYPE_FIN_ACK = "FIN-ACK"    # server -> client, file saved
+
+# The fields every packet carries, and the extra fields of each type (protocol.md 1.1, 1.2).
+PROTOCOL_COMMON_FIELDS: tuple[str, ...] = ("type", "seq", "ack", "size", "payload")
+PROTOCOL_EXTRA_FIELDS: dict[str, frozenset[str]] = {
+    PROTOCOL_TYPE_SYN: frozenset({"window", "timeout", "file_name"}),
+    PROTOCOL_TYPE_SYN_ACK: frozenset({"max_msg_size", "limit_from_seq", "rwnd", "dynamic"}),
+    PROTOCOL_TYPE_ACK: frozenset(),
+    PROTOCOL_TYPE_DATA: frozenset(),
+    PROTOCOL_TYPE_DATA_ACK: frozenset({"max_msg_size", "limit_from_seq", "rwnd"}),
+    PROTOCOL_TYPE_FIN: frozenset({"total_segments", "total_bytes", "sha256"}),
+    PROTOCOL_TYPE_FIN_ACK: frozenset({"ok", "received_bytes"}),
+}
+
+# Types only the client sends. Used to find the client when the capture misses the SYN.
+PROTOCOL_CLIENT_TYPES: frozenset[str] = frozenset({
+    PROTOCOL_TYPE_SYN, PROTOCOL_TYPE_ACK, PROTOCOL_TYPE_DATA, PROTOCOL_TYPE_FIN,
+})
+
+# "No number": the value of seq / ack when a type has none, and the ACK value before
+# segment 0 has arrived (protocol.md, D-03). Segments are numbered from 0.
+PROTOCOL_NO_NUMBER = -1
+PROTOCOL_FIRST_SEQ = 0
+
 HTTP_FIELDS: list[str] = [
     "frame.number", "frame.time_epoch", "frame.time_relative",
     "ip.src", "ip.dst", "ipv6.src", "ipv6.dst",
