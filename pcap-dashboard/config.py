@@ -111,6 +111,20 @@ PROTOCOL_CLIENT_TYPES: frozenset[str] = frozenset({
 PROTOCOL_NO_NUMBER = -1
 PROTOCOL_FIRST_SEQ = 0
 
+# Log format of the Assignment 3 programs (its protocol.md, section 4, and rdt/logger.py):
+# JSON Lines, every line starts with "ts" (epoch seconds), "role" and "event".
+LOG_FIELD_TIME = "ts"
+LOG_FIELD_ROLE = "role"
+LOG_FIELD_EVENT = "event"
+# Packet fields that "<TYPE>_SENT" events copy from the packet header (rdt/packet.describe).
+LOG_FIELD_TYPE = "type"
+LOG_FIELD_SEQ = "seq"
+LOG_FIELD_ACK = "ack"
+LOG_FIELD_ATTEMPT = "attempt"
+LOG_FIELD_REASON = "reason"
+# Every transmitted packet is logged as "<TYPE>_SENT", e.g. "DATA_SENT", "DATA-ACK_SENT".
+LOG_SENT_SUFFIX = "_SENT"
+
 # Marks shown in the message table (Section 14 of Assignment 3). The UI filters by them.
 MARK_RETRANSMISSION = "retransmission"        # the client sent this sequence number again
 MARK_DUPLICATE = "duplicate message"          # the server received a number it already had
