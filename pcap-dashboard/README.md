@@ -385,6 +385,8 @@ The tab was also run on loopback captures of the Assignment 3 programs (recorded
 | Small size, small window | max message 5 bytes, window 1, 300 bytes | 125 | PASS | PASS | PASS (not exercised) | PASS / WARNING / WARNING |
 | Small window with random loss | max 10 bytes, window 2, loss 2 %, 490 segments | 985 | PASS | PASS | PASS (7 timeouts) | WARNING / WARNING / WARNING |
 | Dynamic message size | max 200, window 8, dynamic, loss 2 % | 131 | PASS | PASS | PASS (1 timeout) | WARNING / WARNING / WARNING |
+| CUBIC | 100,000 bytes, max 200, window 64, loss 2 %, delay 50 ms, seed 11 | 1,005 + 12 dropped | PASS | PASS (window 2–27, 8 reductions) | PASS (not exercised) | WARNING / WARNING / WARNING |
+| Compound | the same file and conditions as CUBIC, `cc:compound` | 1,005 + 12 dropped | PASS | PASS (window 2–31, 12 reductions) | PASS (1 timeout) | WARNING / WARNING / WARNING |
 | Capture cut in the middle | the controlled-loss capture cut to frames 20–35 with `editcap` | 16 | WARNING | PASS | PASS | WARNING / WARNING / WARNING |
 
 Two problems in the dashboard were found by these runs and fixed (decisions 11 and 20
