@@ -105,6 +105,16 @@ def _link_key(side: str, msg_type: str | None, seq: int | None, ack: int | None)
     return (side, msg_type)
 
 
+def within_capture(connection: Connection, time_epoch: float) -> bool:
+    """True when a moment lies inside the recorded part of the connection.
+
+    The span is the connection's first to last frame, widened by LOG_MATCH_TOLERANCE_S,
+    because a "sent" event is written just after its frame leaves.
+    """
+    return (connection.start_time - config.LOG_MATCH_TOLERANCE_S
+            <= time_epoch <= connection.end_time + config.LOG_MATCH_TOLERANCE_S)
+
+
 def events_for_connection(connection: Connection, log_events: list[LogEvent]) -> list[LogEvent]:
     """Keep the log events that happened during this connection (with a margin).
 
@@ -135,7 +145,9 @@ def link_log_to_frames(connection: Connection, log_events: list[LogEvent]) -> tu
     3. Time only confirms a pair: if the two times differ by more than
        LOG_MATCH_TOLERANCE_S, the pair is kept but reported as a time mismatch.
     4. Leftover events ("sent" but no frame) and leftover frames of a side whose log is
-       loaded (a frame but no "sent" event) are reported, never hidden.
+       loaded (a frame but no "sent" event) are reported, never hidden. A leftover event
+       before the first or after the last frame is counted apart (outside_capture): a
+       capture that starts or ends in the middle of the connection did not record it.
     5. If the log has sent events but none of them matched, or most links disagree in
        time, the log probably belongs to another run; a note says so.
     Syntax: defaultdict(list) is a dict that creates an empty list the first time a key
@@ -164,13 +176,18 @@ def link_log_to_frames(connection: Connection, log_events: list[LogEvent]) -> tu
             difference = abs(packet.time_epoch - event.time_epoch)
             if difference > config.LOG_MATCH_TOLERANCE_S:
                 report.time_mismatches.append((packet.frame_number, event, difference))
-        report.unmatched_events.extend(events[len(frames):])
+        # A leftover event outside the recorded span is not "missing from the capture":
+        # the recording simply did not cover that moment.
+        for event in events[len(frames):]:
+            target = report.unmatched_events if within_capture(connection, event.time_epoch) else report.outside_capture
+            target.append(event)
         # A frame without an event is only suspicious if that side's log is loaded.
         if key[0] in report.sides_loaded:
             report.unmatched_frames.extend(frames[len(events):])
 
     report.matched = len(links)
     report.unmatched_events.sort(key=lambda event: event.time_epoch)
+    report.outside_capture.sort(key=lambda event: event.time_epoch)
     report.unmatched_frames.sort(key=lambda packet: packet.frame_number)
     report.time_mismatches.sort(key=lambda item: item[0])
     if sent_events and report.matched == 0:
@@ -394,8 +411,8 @@ def build_flow(connection: Connection, log_events: list[LogEvent] | None = None)
     1. Keep only the log events within this connection's time span, and link the
        "sent" events to frames.
     2. One row per decoded frame and per undecodable frame.
-    3. Log-only rows: DROPPED packets (with the frames just before and after),
-       timeouts, and "sent" events that have no frame.
+    3. Log-only rows, within the recorded span: DROPPED packets (with the frames just
+       before and after), timeouts, and "sent" events that have no frame.
     4. Sort all rows by time. A row without a frame sorts by its log time; math.inf puts
        it after a frame with the same time.
     5. Add the marks: retransmissions, duplicates, ACK marks, gaps, and the two link
@@ -414,7 +431,8 @@ def build_flow(connection: Connection, log_events: list[LogEvent] | None = None)
                    msg_type=UNDECODABLE_TYPE, marks=[config.MARK_UNDECODABLE], note=frame.problem)
         for frame in connection.undecodable
     ]
-    for event in events:
+    # Log-only rows are shown for the recorded span only; the checks still use every event.
+    for event in (event for event in events if within_capture(connection, event.time_epoch)):
         if event.kind == KIND_DROPPED:
             rows.append(_log_row(event, event.msg_type or config.PROTOCOL_TYPE_DATA, config.MARK_DROPPED,
                                  neighbour_frames_note(connection, event.time_epoch)))
@@ -424,6 +442,10 @@ def build_flow(connection: Connection, log_events: list[LogEvent] | None = None)
     for event in link.unmatched_events:
         rows.append(_log_row(event, event.msg_type or "", config.MARK_NOT_CAPTURED,
                              neighbour_frames_note(connection, event.time_epoch)))
+    if link.outside_capture:
+        link.notes.append(f"{len(link.outside_capture)} \"sent\" event(s) of the log happened before the first or "
+                          "after the last frame of this connection: the capture did not record that part. "
+                          "They are used by the checks but not listed in the table.")
     rows.sort(key=lambda row: (row.time_epoch, row.frame_number if row.frame_number is not None else math.inf))
 
     mark_retransmissions(rows)

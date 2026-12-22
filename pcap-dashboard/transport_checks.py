@@ -118,16 +118,23 @@ def _check_new_segment_order(flow: FlowReconstruction, first_seq: int) -> list[E
     1. Take the client's first transmissions (attempt == 1) in the order it decided them
        (_transmission_decisions: queued or dropped). Retransmissions (attempt > 1) are
        never errors and are skipped.
-    2. The first must be first_seq, each next one the previous + 1.
-    3. A jump or a step back is a failure, with the event, the expected and the actual
+    2. Each new segment must be the previous one + 1.
+    3. The first must be 0 when the capture holds the SYN; when the capture started
+       later, counting starts at the first new segment in the log.
+    4. A jump or a step back is a failure, with the event, the expected and the actual
        number. After a failure the count continues from the actual number, so one
        mistake is reported once and not on every later segment.
     """
     failures: list[Evidence] = []
-    expected = first_seq
-    for event in _transmission_decisions(flow):
-        if event.attempt != 1 or event.seq is None:
-            continue
+    new_segments = [event for event in _transmission_decisions(flow)
+                    if event.attempt == 1 and event.seq is not None]
+    if not new_segments:
+        return failures
+    # With the SYN captured the transfer must start at segment 0. Without it, the log may
+    # also start later (only events near the capture are used), so its first new segment
+    # is the starting point.
+    expected = first_seq if transport_flow.connection_has_syn(flow.connection) else new_segments[0].seq
+    for event in new_segments:
         if event.seq != expected:
             failures.append(_event_evidence(
                 flow, event, f"New segment {event.seq} was sent when segment {expected} was the next new one.",
@@ -165,7 +172,10 @@ def _check_never_captured(flow: FlowReconstruction, expected_numbers: list[int],
             continue
         sent = [event for event in transmissions if event.seq == number and event.kind == KIND_SENT]
         dropped = [event for event in transmissions if event.seq == number and event.kind == KIND_DROPPED]
-        if sent:
+        if sent and not transport_flow.within_capture(flow.connection, sent[0].time_epoch):
+            warnings.append(_event_evidence(flow, sent[0], detail + " The log says it was sent outside the "
+                                            "recorded part of the connection.", expected, actual))
+        elif sent:
             warnings.append(_event_evidence(flow, sent[0], detail + " The log says it was sent, so the capture "
                                             "missed it.", expected, actual))
         elif not capture_complete:
@@ -315,11 +325,21 @@ def _configured_window(flow: FlowReconstruction) -> int | None:
     return None
 
 
-def _check_window_in_capture(flow: FlowReconstruction) -> tuple[list[Evidence], int, int | None]:
+def _limit_text(window: int | None, receive_window: int | None) -> str:
+    """Name the fixed limit that was used, e.g. "min(window_size 4, rwnd 64) = 4"."""
+    if window is not None and receive_window is not None:
+        return f"min(window_size {window}, rwnd {receive_window}) = {min(window, receive_window)}"
+    if receive_window is not None:
+        return f"rwnd {receive_window} (window_size unknown: the capture has no SYN)"
+    return f"window_size {window} (rwnd unknown)"
+
+
+def _check_window_in_capture(flow: FlowReconstruction) -> tuple[list[Evidence], int, str | None]:
     """Independent check from the capture alone: data in flight vs the configured maximum.
 
     Returns:
-        (failures, largest data in flight seen, the limit used or None if unknown).
+        (failures, largest data in flight seen, a text naming the limit used, or None
+        when neither window_size nor rwnd is known).
 
     How it works:
     1. The limit is min(window from the SYN, rwnd), where rwnd is the latest receive
@@ -358,8 +378,9 @@ def _check_window_in_capture(flow: FlowReconstruction) -> tuple[list[Evidence], 
                         f"{in_flight} segments in flight.",
                 expected=f"at most {min(limits)} in flight (window_size / rwnd)", actual=f"{in_flight} in flight",
             ))
-    limits = [value for value in (window, receive_window) if value is not None]
-    return failures, largest, (min(limits) if limits else None)
+    if window is None and receive_window is None:
+        return failures, largest, None
+    return failures, largest, _limit_text(window, receive_window)
 
 
 def window_violated(event: LogEvent) -> bool:
@@ -419,11 +440,10 @@ def check_window(flow: FlowReconstruction) -> CheckResult:
 
     parts = []
     if limit is not None:
-        parts.append(f"Capture: at most {largest} segment(s) in flight at a new segment; the configured limit "
-                     f"min(window_size, rwnd) is {limit}.")
+        parts.append(f"Capture: at most {largest} segment(s) in flight at a new segment; the fixed limit is {limit}.")
     else:
         parts.append(f"Capture: at most {largest} segment(s) in flight; the configured window is unknown "
-                     "(the capture has no SYN).")
+                     "(the capture has neither the SYN nor an rwnd).")
     if has_client_log and tested:
         parts.append(f"Log: {tested} new segment(s) compared with the window allowed at that moment"
                      f"{'; all within it' if not log_failures else ''}.")

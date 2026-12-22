@@ -210,3 +210,18 @@ def test_order_of_new_segments_uses_decision_time_not_send_time() -> None:
               sent(1.70, 2, attempt=2, line=7)]
     result = run(rows, events)[0]
     assert result.status == STATUS_PASS, [item.detail for item in result.evidence]
+
+
+def test_capture_cut_mid_connection_with_full_log_is_a_warning_not_a_failure() -> None:
+    # Real pattern (a capture cut with editcap): the recording holds only DATA 2..3, while
+    # the log holds the whole run. Segments 0 and 1 were sent before the capture began,
+    # and segment 4 after it ended: neither is a protocol error.
+    rows = [data(5.0, 2), data(5.01, 3), data_ack(5.1, 3)]
+    events = [sent(1.0, 0, line=1), sent(1.1, 1, line=2), sent(5.0, 2, line=3), sent(5.01, 3, line=4),
+              sent(9.0, 4, line=5)]
+    flow = transport_flow.build_flow(connection_from(rows), events)
+    result = transport_checks.run_all_checks(flow)[0]
+    assert result.status == STATUS_WARNING, result.explanation
+    assert not any("was sent when" in item.detail for item in result.evidence)
+    assert [event.seq for event in flow.link.outside_capture] == [0, 1, 4]
+    assert flow.link.unmatched_events == []

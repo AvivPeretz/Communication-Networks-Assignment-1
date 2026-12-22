@@ -295,6 +295,9 @@ class LinkReport:
         unmatched_frames: frames of a side whose log is loaded but which have no "sent" event.
         time_mismatches: (frame_number, event, seconds) for links whose times disagree by
             more than the tolerance: the order matched, but time did not confirm it.
+        outside_capture: "sent" events with no frame that happened before the first or
+            after the last frame of the connection: the recording did not cover them, so
+            they are not reported as missing from the capture.
         notes: general problems, e.g. "the log seems to come from a different run".
     """
 
@@ -303,4 +306,5 @@ class LinkReport:
     unmatched_events: list[LogEvent] = field(default_factory=list)
     unmatched_frames: list[ProtocolPacket] = field(default_factory=list)
     time_mismatches: list[tuple[int, LogEvent, float]] = field(default_factory=list)
+    outside_capture: list[LogEvent] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
