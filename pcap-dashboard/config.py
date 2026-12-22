@@ -111,6 +111,27 @@ PROTOCOL_CLIENT_TYPES: frozenset[str] = frozenset({
 PROTOCOL_NO_NUMBER = -1
 PROTOCOL_FIRST_SEQ = 0
 
+# Marks shown in the message table (Section 14 of Assignment 3). The UI filters by them.
+MARK_RETRANSMISSION = "retransmission"        # the client sent this sequence number again
+MARK_DUPLICATE = "duplicate message"          # the server received a number it already had
+MARK_DUPLICATE_ACK = "duplicate ACK"          # repeats the current highest ACK number
+MARK_OLD_ACK = "old ACK"                      # lower than the highest ACK number already sent
+MARK_GAP_OPENED = "gap opened"                # arrived while earlier numbers were missing
+MARK_GAP_CLOSED = "gap closed"                # delivered the last missing number of a gap
+MARK_DROPPED = "dropped by emulation"         # log only: never sent, so no frame
+MARK_TIMEOUT = "timeout"                      # log only: the retransmission timer expired
+MARK_NOT_CAPTURED = "sent in log, not in capture"
+MARK_NO_LOG_EVENT = "no sent event in log"
+MARK_UNDECODABLE = "undecodable"
+
+# A log "sent" event and its frame are written within microseconds of each other on
+# the same machine. A link whose times differ by more than this is reported as
+# "time does not confirm the match".
+LOG_MATCH_TOLERANCE_S = 0.5
+# Log events more than this far outside a connection's first and last frame are not
+# considered part of that connection (a log from another run, or another connection).
+LOG_CONNECTION_MARGIN_S = 30.0
+
 HTTP_FIELDS: list[str] = [
     "frame.number", "frame.time_epoch", "frame.time_relative",
     "ip.src", "ip.dst", "ipv6.src", "ipv6.dst",

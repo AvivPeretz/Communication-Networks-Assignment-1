@@ -58,3 +58,17 @@ def packet_table(rows: list[tuple[float, str, bytes]], udp_stream: int = 0) -> p
     table = pd.DataFrame(records)
     table["udp_stream"] = table["udp_stream"].astype("Int64")
     return table
+
+
+def connection_from(rows: list[tuple[float, str, bytes]]):
+    """Decode a synthetic capture and return its single connection."""
+    import transport_decoder
+    [connection] = transport_decoder.find_connections(packet_table(rows))
+    return connection
+
+
+def log_event(kind: str, time_epoch: float, side: str = "client", line: int = 1, **values):
+    """A LogEvent of the given kind (the event name is the kind in upper case)."""
+    from transport_model import LogEvent
+    return LogEvent(file_name=f"{side}.jsonl", line_number=line, side=side, time_epoch=time_epoch,
+                    event=kind.upper(), kind=kind, **values)

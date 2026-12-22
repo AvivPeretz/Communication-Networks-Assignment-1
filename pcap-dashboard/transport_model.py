@@ -32,6 +32,19 @@ STATUS_FAIL = "FAIL"
 SIDE_CLIENT = "client"
 SIDE_SERVER = "server"
 
+# What a log event means for the dashboard. transport_log.py maps every event name
+# of the Assignment 3 logs to one of these kinds, so the other modules never depend on
+# the exact names.
+KIND_QUEUED = "queued"          # a packet entered the delayed send queue (not on the wire yet)
+KIND_SENT = "sent"              # a packet was handed to the socket: this one matches a frame
+KIND_DROPPED = "dropped"        # the loss emulation dropped the packet: it has no frame
+KIND_TIMEOUT = "timeout"        # the retransmission timer expired
+KIND_RETRANSMIT = "retransmit"  # the client decided to retransmit (with a reason)
+KIND_RECEIVED = "received"      # a packet arrived at this side
+KIND_WINDOW = "window change"   # a congestion / send window changed
+KIND_CONFIG = "configuration"   # the run's settings (window_size, timeout, ...)
+KIND_OTHER = "other"            # every other event (shown, but not used by the checks)
+
 
 @dataclass(frozen=True)
 class ProtocolPacket:
@@ -85,6 +98,7 @@ class LogEvent:
         in_flight: segments in flight that the client recorded with a DATA event.
         allowed_window: the window that was allowed at that moment.
         reason: why it happened, e.g. the reason of a retransmission.
+        kind: what the event means (one of the KIND_* constants above).
         fields: the whole JSON object of the line.
 
     In plain English: one event the program itself wrote down, such as "sent DATA 7"
@@ -104,6 +118,7 @@ class LogEvent:
     in_flight: int | None = None
     allowed_window: int | None = None
     reason: str | None = None
+    kind: str = KIND_OTHER
     fields: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -214,3 +229,78 @@ class Connection:
     def end_time(self) -> float:
         """Capture time of the last decoded packet of the connection."""
         return self.packets[-1].time_epoch
+
+
+@dataclass
+class MessageRow:
+    """One row of the message table: a captured frame, a log-only event, or both.
+
+    Attributes:
+        time_epoch: frame time, or the log time for a row without a frame.
+        frame_number: the captured frame, or None (DROPPED, timeout, sent-but-not-captured).
+        direction: "client → server", "server → client", or "client (log)" for client events.
+        msg_type, seq, ack, attempt, payload_size: the message, when known.
+        frame_length: length of the frame on the wire, or None without a frame.
+        marks: the marks of Section 14 (retransmission, duplicate message, ...).
+        source: SOURCE_PCAP, SOURCE_LOG or SOURCE_BOTH.
+        log_reference: the log line that this row comes from or was linked to.
+        attempt_from_log: True when `attempt` was read from the log (the packets carry none).
+        note: extra explanation, e.g. the frames just before and after a DROPPED event.
+
+    Not frozen: the marks are added step by step while the table is built.
+    """
+
+    time_epoch: float
+    frame_number: int | None
+    direction: str
+    msg_type: str
+    seq: int | None = None
+    ack: int | None = None
+    attempt: int | None = None
+    payload_size: int | None = None
+    frame_length: int | None = None
+    marks: list[str] = field(default_factory=list)
+    source: str = SOURCE_PCAP
+    log_reference: str | None = None
+    attempt_from_log: bool = False
+    note: str = ""
+
+
+@dataclass
+class Gap:
+    """A hole in the received sequence: a segment arrived while earlier ones were missing.
+
+    Attributes:
+        missing: the sequence numbers that were missing when the gap opened.
+        opened_frame, opened_time: the frame whose arrival revealed the hole.
+        closed_frame, closed_time: the frame that delivered the last missing number, or
+            None if the gap never closed in this capture.
+    """
+
+    missing: list[int]
+    opened_frame: int
+    opened_time: float
+    closed_frame: int | None = None
+    closed_time: float | None = None
+
+
+@dataclass
+class LinkReport:
+    """How well the log lines up with the capture (Section 14: "link the event").
+
+    Attributes:
+        sides_loaded: the sides whose log was loaded ("client", "server").
+        matched: number of log "sent" events linked to a frame.
+        unmatched_events: "sent" events with no frame (reported, never hidden).
+        unmatched_frames: frames of a side whose log is loaded but which have no "sent" event.
+        time_mismatches: (frame_number, event, seconds) for links whose times disagree by
+            more than the tolerance: the order matched, but time did not confirm it.
+        notes: general problems, e.g. "the log seems to come from a different run".
+    """
+
+    sides_loaded: list[str] = field(default_factory=list)
+    matched: int = 0
+    unmatched_events: list[LogEvent] = field(default_factory=list)
+    unmatched_frames: list[ProtocolPacket] = field(default_factory=list)
+    time_mismatches: list[tuple[int, LogEvent, float]] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
