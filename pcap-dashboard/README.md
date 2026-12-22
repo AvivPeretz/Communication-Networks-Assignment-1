@@ -118,7 +118,7 @@ the run's log folder in the Transport protocol tab.
 | `analysis.py` | Pure functions (no file access, no UI): summary, endpoints, protocols, charts data, request/response matching, transaction details, the AI query functions and the HTTP vs HTTPS report. |
 | `ai_assistant.py` | Groq client, tool definitions, the tool-calling loop, the Evidence table and the citation check. Also writes the Capture report's optional AI summary. |
 | `report.py` | The Capture report: pure functions that collect the report's facts (with evidence) from `analysis.py`, a protocol glossary, and fixed sentence templates that turn the facts into readable text. No parsing of its own. |
-| `config.py` | Constants: tshark field lists, display limits, chart palette, model defaults, and (V2) TCP flag bits, system ports and the 30-packet window. |
+| `config.py` | Constants: tshark field lists, display limits, chart palette, model defaults, (V2) TCP flag bits, system ports and the 30-packet window, and (V3) the Assignment 3 packet and log formats, the mark names and the two linking tolerances. |
 | `flows.py` (V2) | Splits the packets into flows, decides the client and server of each flow, and adds each packet's direction. Builds the flow table. |
 | `features.py` (V2) | The flow features: basic (Section 12) and extra (Section 13). Pure functions over one flow's packets. |
 | `flow_queries.py` (V2) | The two AI query functions for flows (`list_flows`, `get_flow_features`), in the same result + evidence format as `analysis.py`. |
@@ -247,7 +247,8 @@ Version 3 analyzes the reliable transfer protocol of Assignment 3, Part 1: a cli
 a server that implement a TCP-like protocol (handshake, segments, sliding window,
 cumulative ACK, timeout, retransmission) in the application layer, over UDP. Its packet
 and log formats are defined in that repository's `protocol.md`; the field names used
-here are in `config.py` (`PROTOCOL_*` and `LOG_FIELD_*`).
+here are in `config.py` (`PROTOCOL_*`, `LOG_FIELD_*` and the two `LOG_*` values check C reads:
+the fast-retransmit reason words and the `TRANSFER_FAILED` event).
 
 ### What was added
 
@@ -370,10 +371,14 @@ Each check shows PASS, WARNING or FAIL **in text**, a short explanation, and its
 
 ### Tested on real runs
 
-The tests in `tests/test_transport_*.py` cover decoding every type, rejecting unrelated
-UDP, every mark (including attempt 1 dropped and attempt 2 sent), and each check with a
+The tests in `tests/test_transport_*.py` cover the two UDP columns of the parser (on a
+small capture the test writes itself), decoding every type, rejecting unrelated UDP,
+every mark (including attempt 1 dropped and attempt 2 sent), and each check with a
 correct run, a broken run and no log. They also cover a window reduction that leaves too
-much data in flight, which must not FAIL.
+much data in flight (which must not FAIL), handshake and closing timeouts, a client that
+gives up (`TRANSFER_FAILED`, a WARNING), an empty file, and a server log loaded alone.
+There are 44 test functions; pytest reports 55 tests, because two decoder tests run once
+per case (7 message types, 6 kinds of unrelated payload).
 
 The tab was also run on loopback captures of the Assignment 3 programs (recorded with
 `dumpcap`, kept out of git). Results with both logs loaded:
@@ -390,7 +395,10 @@ The tab was also run on loopback captures of the Assignment 3 programs (recorded
 | Capture cut in the middle | the controlled-loss capture cut to frames 20–35 with `editcap` | 16 | WARNING | PASS | PASS | WARNING / WARNING / WARNING |
 
 Two problems in the dashboard were found by these runs and fixed (decisions 11 and 20
-below). No protocol violation was found. Every "sent" event matched its frame.
+below). No protocol violation was found. In every complete run, every "sent" event
+matched its frame. In the cut capture, the "sent" events of the part that was cut away
+have no frame, by design: they are listed as "sent in log, not in capture" when they are
+within 0.5 s of the recorded part, and only counted (a note) when they are further away.
 
 ### Design decisions (V3)
 

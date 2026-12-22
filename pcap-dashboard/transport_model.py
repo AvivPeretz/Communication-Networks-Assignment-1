@@ -41,7 +41,6 @@ KIND_DROPPED = "dropped"        # the loss emulation dropped the packet: it has 
 KIND_TIMEOUT = "timeout"        # the retransmission timer expired
 KIND_RETRANSMIT = "retransmit"  # the client decided to retransmit (with a reason)
 KIND_RECEIVED = "received"      # a packet arrived at this side
-KIND_WINDOW = "window change"   # a congestion / send window changed
 KIND_CONFIG = "configuration"   # the run's settings (window_size, timeout, ...)
 KIND_OTHER = "other"            # every other event (shown, but not used by the checks)
 

@@ -122,6 +122,12 @@ LOG_FIELD_SEQ = "seq"
 LOG_FIELD_ACK = "ack"
 LOG_FIELD_ATTEMPT = "attempt"
 LOG_FIELD_REASON = "reason"
+# Words in a logged retransmission reason that mean "fast retransmit after three
+# duplicate ACKs" (the client logs reason "fast_retransmit"). Such a retransmission does
+# not answer a timeout (transport_checks.py, check C).
+LOG_FAST_RETRANSMIT_REASON_WORDS: tuple[str, ...] = ("fast", "dup")
+# The client event that ends its run when it gives up (a retry limit was reached).
+LOG_EVENT_TRANSFER_FAILED = "TRANSFER_FAILED"
 # Logged by the client with every DATA transmission (Assignment 3 client.py, _transmit):
 # the segments in flight, counted AFTER this segment was added, and the window allowed
 # at that moment, min(window_size, rwnd, congestion window).

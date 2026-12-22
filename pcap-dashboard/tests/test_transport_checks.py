@@ -6,10 +6,13 @@ the rule, where FAIL must point at the exact frame or log event) and a run witho
 
 from __future__ import annotations
 
+import json
+
 from transport_helpers import connection_from, log_event, packet_bytes
 
 import transport_checks  # noqa: E402
 import transport_flow  # noqa: E402
+import transport_log  # noqa: E402
 from transport_model import (  # noqa: E402
     KIND_DROPPED, KIND_SENT, KIND_TIMEOUT, STATUS_FAIL, STATUS_PASS, STATUS_WARNING,
 )
@@ -225,3 +228,120 @@ def test_capture_cut_mid_connection_with_full_log_is_a_warning_not_a_failure() -
     assert not any("was sent when" in item.detail for item in result.evidence)
     assert [event.seq for event in flow.link.outside_capture] == [0, 1, 4]
     assert flow.link.unmatched_events == []
+
+
+# --- Handshake and closing timeouts, giving up, empty file, server log only -------------------
+# These use real log lines, read by transport_log.py, in the format the Assignment 3
+# programs write (client.py: "<TYPE>_SENT" with attempt, HANDSHAKE_TIMEOUT, CLOSE_TIMEOUT,
+# TRANSFER_FAILED; server.py: "<TYPE>_SENT" with the packet header).
+
+
+def log_lines(file_name: str, *records: dict) -> list:
+    """Parse JSON log records exactly as an uploaded log file would be read."""
+    events, problems = transport_log.parse_log_text("\n".join(json.dumps(record) for record in records), file_name)
+    assert problems == []
+    return events
+
+
+def client_record(time_epoch: float, event: str, **values) -> dict:
+    return {"ts": time_epoch, "role": "client", "event": event, **values}
+
+
+def control_sent(time_epoch: float, message_type: str, attempt: int, **values) -> dict:
+    """A control packet as client.py logs it: "<TYPE>_SENT" with the header and the attempt."""
+    return client_record(time_epoch, f"{message_type}_SENT", type=message_type, seq=values.pop("seq", -1),
+                         ack=-1, size=0, attempt=attempt, **values)
+
+
+RETRIED_SYN = [(0.99, "client", packet_bytes("SYN", window=4)), (1.50, "client", packet_bytes("SYN", window=4)),
+               (1.51, "server", packet_bytes("SYN-ACK", rwnd=64)), (1.52, "client", packet_bytes("ACK")),
+               data(1.60, 0), data_ack(1.70, 0)] + closing(1.80, 1)
+
+
+def test_handshake_timeout_answered_by_a_second_syn_passes() -> None:
+    events = log_lines("client.jsonl",
+                       control_sent(0.99, "SYN", 1),
+                       client_record(1.49, "HANDSHAKE_TIMEOUT", attempt=1, waiting_for="SYN-ACK"),
+                       control_sent(1.50, "SYN", 2))
+    result = run(RETRIED_SYN, events)[2]
+    assert result.status == STATUS_PASS, [item.detail for item in result.evidence]
+    assert result.explanation.startswith("1 timeout(s)")
+
+
+def test_handshake_timeout_without_a_second_syn_fails_at_the_timeout_line() -> None:
+    events = log_lines("client.jsonl",
+                       control_sent(0.99, "SYN", 1),
+                       client_record(1.49, "HANDSHAKE_TIMEOUT", attempt=1, waiting_for="SYN-ACK"))
+    result = run(RETRIED_SYN, events)[2]
+    assert result.status == STATUS_FAIL
+    assert result.evidence[0].log_reference == "client.jsonl line 2 (HANDSHAKE_TIMEOUT)"
+    assert result.evidence[0].expected == "retransmission of SYN"
+
+
+RETRIED_FIN = HANDSHAKE + [data(1.10, 0), data_ack(1.20, 0),
+                           (1.30, "client", packet_bytes("FIN", seq=1, total_segments=1)),
+                           (1.81, "client", packet_bytes("FIN", seq=1, total_segments=1)),
+                           (1.82, "server", packet_bytes("FIN-ACK"))]
+
+
+def test_closing_timeout_answered_by_a_second_fin_passes_and_a_missing_one_fails() -> None:
+    first_fin = control_sent(1.30, "FIN", 1, seq=1, total_segments=1)
+    timeout = client_record(1.80, "CLOSE_TIMEOUT", attempt=1, waiting_for="FIN-ACK")
+    second_fin = control_sent(1.81, "FIN", 2, seq=1, total_segments=1)
+
+    answered = run(RETRIED_FIN, log_lines("client.jsonl", first_fin, timeout, second_fin))[2]
+    assert answered.status == STATUS_PASS, [item.detail for item in answered.evidence]
+
+    unanswered = run(RETRIED_FIN, log_lines("client.jsonl", first_fin, timeout))[2]
+    assert unanswered.status == STATUS_FAIL
+    assert unanswered.evidence[0].log_reference == "client.jsonl line 2 (CLOSE_TIMEOUT)"
+    assert unanswered.evidence[0].expected == "retransmission of FIN"
+
+
+def test_giving_up_after_a_timeout_is_a_warning_with_the_transfer_failed_line() -> None:
+    # Two SYNs and no SYN-ACK: the first timeout is answered by SYN 2, after the second
+    # one the client gives up. Giving up is specified behaviour, so not a FAIL.
+    rows = [(0.99, "client", packet_bytes("SYN", window=4)), (1.50, "client", packet_bytes("SYN", window=4))]
+    events = log_lines("client.jsonl",
+                       control_sent(0.99, "SYN", 1),
+                       client_record(1.49, "HANDSHAKE_TIMEOUT", attempt=1, waiting_for="SYN-ACK"),
+                       control_sent(1.50, "SYN", 2),
+                       client_record(2.00, "HANDSHAKE_TIMEOUT", attempt=2, waiting_for="SYN-ACK"),
+                       client_record(2.00, "TRANSFER_FAILED", reason="no SYN-ACK after 2 attempts"))
+    result = run(rows, events)[2]
+    assert result.status == STATUS_WARNING
+    [evidence] = result.evidence
+    assert evidence.log_reference == "client.jsonl line 5 (TRANSFER_FAILED)"
+    assert "no SYN-ACK after 2 attempts" in evidence.detail
+
+
+def test_empty_file_passes_the_sequence_check_with_the_fin_frame() -> None:
+    rows = HANDSHAKE + [(1.10, "client", packet_bytes("FIN", seq=0, total_segments=0, total_bytes=0)),
+                        (1.11, "server", packet_bytes("FIN-ACK", received_bytes=0))]
+    result = run(rows)[0]
+    assert result.status == STATUS_PASS
+    assert "empty" in result.explanation
+    assert [item.frame_number for item in result.evidence] == [4]
+
+
+def test_server_log_only_links_server_frames_and_leaves_client_checks_unverified() -> None:
+    def server_sent(time_epoch: float, message_type: str, ack: int = -1) -> dict:
+        return {"ts": time_epoch, "role": "server", "event": f"{message_type}_SENT", "type": message_type,
+                "seq": -1, "ack": ack, "size": 0}
+
+    events = log_lines("server.jsonl",
+                       server_sent(1.01, "SYN-ACK"),
+                       server_sent(1.20, "DATA-ACK", 0), server_sent(1.21, "DATA-ACK", 1),
+                       server_sent(1.40, "DATA-ACK", 2), server_sent(1.41, "DATA-ACK", 3),
+                       server_sent(1.51, "FIN-ACK"))
+    flow = transport_flow.build_flow(connection_from(CLEAN), events)
+
+    # Every server frame is linked; client frames are not reported as missing a "sent"
+    # event, because the client log is not loaded.
+    assert flow.link.sides_loaded == ["server"]
+    assert flow.link.matched == 6
+    assert flow.link.unmatched_events == [] and flow.link.unmatched_frames == []
+    sequence, window, timeout = transport_checks.run_all_checks(flow)
+    assert sequence.status == STATUS_PASS  # no gap: the order is verified from the capture
+    assert window.status == STATUS_WARNING  # the congestion window is only in the client log
+    assert timeout.status == STATUS_WARNING  # timeouts are only in the client log

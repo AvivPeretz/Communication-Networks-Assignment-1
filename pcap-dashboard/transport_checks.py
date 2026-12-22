@@ -33,11 +33,6 @@ TITLE_SEQUENCE = "A. Do the sequence numbers advance as they should?"
 TITLE_WINDOW = "B. Did the client send more than the window allows?"
 TITLE_TIMEOUT = "C. Did a timeout lead to a retransmission as required?"
 
-# Words in a logged retransmission reason that mean "fast retransmit after three
-# duplicate ACKs". Such a retransmission does not answer a timeout.
-FAST_RETRANSMIT_WORDS: tuple[str, ...] = ("fast", "dup")
-# Event that ends the client's run when it gives up (retry limit reached).
-TRANSFER_FAILED_EVENT = "TRANSFER_FAILED"
 
 
 # --- Small helpers ------------------------------------------------------------------------------
@@ -462,7 +457,7 @@ def check_window(flow: FlowReconstruction) -> CheckResult:
 
 def _is_fast_retransmit(event: LogEvent) -> bool:
     """True when the logged reason says the retransmission came from three duplicate ACKs."""
-    return event.reason is not None and any(word in event.reason.lower() for word in FAST_RETRANSMIT_WORDS)
+    return event.reason is not None and any(word in event.reason.lower() for word in config.LOG_FAST_RETRANSMIT_REASON_WORDS)
 
 
 def _answers_timeout(timeout: LogEvent, event: LogEvent) -> bool:
@@ -523,7 +518,7 @@ def check_timeouts(flow: FlowReconstruction) -> CheckResult:
             continue
         fast = [event for event in later if event.kind in (KIND_SENT, KIND_DROPPED) and _is_fast_retransmit(event)
                 and event.msg_type == timeout.msg_type and event.seq == timeout.seq]
-        gave_up = [event for event in later if event.event == TRANSFER_FAILED_EVENT]
+        gave_up = [event for event in later if event.event == config.LOG_EVENT_TRANSFER_FAILED]
         if gave_up:
             warnings.append(_event_evidence(flow, gave_up[0], f"After the timeout of {what} the client gave up "
                                             f"({gave_up[0].reason or 'retry limit'}).",
