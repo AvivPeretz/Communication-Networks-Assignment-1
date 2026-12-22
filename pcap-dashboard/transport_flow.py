@@ -57,6 +57,8 @@ class FlowReconstruction:
         link: how the log lines up with the capture (empty when no log is loaded).
         log_events: the log events used for this connection (empty without a log).
         links: frame number -> the log "sent" event linked to that frame.
+        logs_loaded: True when any log event was passed in, even if none of them
+            belongs to this connection (a log of another run is loaded but not used).
     """
 
     connection: Connection
@@ -65,6 +67,7 @@ class FlowReconstruction:
     link: LinkReport
     log_events: list[LogEvent] = field(default_factory=list)
     links: dict[int, LogEvent] = field(default_factory=dict)
+    logs_loaded: bool = False
 
     def frame_of(self, event: LogEvent) -> int | None:
         """The frame linked to a log event, or None (a DROPPED event never has one).
@@ -458,4 +461,4 @@ def build_flow(connection: Connection, log_events: list[LogEvent] | None = None)
         if row.frame_number in unmatched_frame_numbers:
             row.marks.append(config.MARK_NO_LOG_EVENT)
     return FlowReconstruction(connection=connection, rows=rows, gaps=gaps, link=link,
-                              log_events=events, links=links)
+                              log_events=events, links=links, logs_loaded=bool(log_events))

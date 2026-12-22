@@ -484,7 +484,9 @@ def check_timeouts(flow: FlowReconstruction) -> CheckResult:
     """Check C: each timeout is followed by a retransmission of what timed out, before the next timeout.
 
     How it works:
-    1. Timeouts exist only in the client log. Without it: WARNING.
+    1. Timeouts exist only in the client log. Without it: WARNING. The explanation says
+       why there is none: no log loaded, a loaded log of another run (none of its events
+       falls within this connection), or only the server log matched.
     2. No timeout in the log: PASS, saying the rule was not exercised in this run.
     3. For each timeout, look for a matching retransmission (_answers_timeout) after it
        and before the next timeout. Found: fine (its frame is linked when it was sent).
@@ -497,9 +499,16 @@ def check_timeouts(flow: FlowReconstruction) -> CheckResult:
     """
     client_events = _client_events(flow)
     if not client_events:
+        if not flow.logs_loaded:
+            reason = "Timeouts are recorded only in the client log, which is not loaded"
+        elif not flow.log_events:
+            reason = ("The loaded log was not used: none of its events falls within this connection's time "
+                      "span, so it comes from another run. Timeouts are recorded only in the client log")
+        else:
+            reason = ("No client log event falls within this connection (only the server log matched). "
+                      "Timeouts are recorded only in the client log")
         return CheckResult(TITLE_TIMEOUT, STATUS_WARNING,
-                           "Timeouts are recorded only in the client log, which is not loaded, so this rule "
-                           "was not verified. (The capture cannot show a timer expiring.)")
+                           f"{reason}, so this rule was not verified. (The capture cannot show a timer expiring.)")
     timeouts = [event for event in client_events if event.kind == KIND_TIMEOUT and event.msg_type]
     if not timeouts:
         return CheckResult(TITLE_TIMEOUT, STATUS_PASS,

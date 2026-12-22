@@ -345,3 +345,20 @@ def test_server_log_only_links_server_frames_and_leaves_client_checks_unverified
     assert sequence.status == STATUS_PASS  # no gap: the order is verified from the capture
     assert window.status == STATUS_WARNING  # the congestion window is only in the client log
     assert timeout.status == STATUS_WARNING  # timeouts are only in the client log
+    assert "only the server log" in timeout.explanation
+    assert "not loaded" not in timeout.explanation
+
+
+def test_timeout_wording_without_log_and_with_a_log_of_another_run() -> None:
+    # No log at all: "not loaded". A log whose events all fall outside this connection's
+    # time span was loaded but rejected: the explanation must say so, not "not loaded".
+    # Both stay WARNING: the decision is the same, only the reason differs.
+    without_log = run(CLEAN)[2]
+    assert without_log.status == STATUS_WARNING
+    assert "not loaded" in without_log.explanation
+
+    other_run = [sent(5000.0, 0, line=1), log_event(KIND_TIMEOUT, 5001.0, line=2, msg_type="DATA", seq=0)]
+    rejected = run(CLEAN, other_run)[2]
+    assert rejected.status == STATUS_WARNING
+    assert "not loaded" not in rejected.explanation
+    assert "another run" in rejected.explanation
