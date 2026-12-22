@@ -261,7 +261,10 @@ def check_sequence_numbers(flow: FlowReconstruction) -> CheckResult:
 
     retransmissions = sum(config.MARK_RETRANSMISSION in row.marks for row in flow.rows)
     parts = [f"Segments {first_seq} to {last_segment} ({len(expected_numbers)} segments)."]
-    if not has_client_log:
+    if not has_client_log and not flow.gaps:
+        # No gap means every new number arrived as contiguous + 1: the order is verified.
+        parts.append("New segments appear in the capture in order, each one more than the previous.")
+    elif not has_client_log:
         parts.append("Without the client log, the order of NEW segments and the cause of gaps are not verified.")
     elif order_ok:
         parts.append("New segments advance by exactly one (client log).")
